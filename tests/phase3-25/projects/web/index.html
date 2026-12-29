@@ -1,0 +1,29 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Shipment units</title>
+<form>
+  <label>Items <input required></label>
+  <button>Pack</button>
+</form>
+<ol></ol>
+<script type="module">
+  const list = document.querySelector("ol");
+  function add([id, units]) {
+    const item = document.createElement("li");
+    item.textContent = id + ": " + units;
+    list.append(item);
+  }
+  for (const row of await (await fetch("/orders")).json()) add(row);
+  document.querySelector("form").onsubmit = async event => {
+    event.preventDefault();
+    const items = JSON.parse(document.querySelector("input").value);
+    const response = await fetch("/orders", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({id: list.children.length + 1, items})
+    });
+    const row = await response.json();
+    if (response.ok) add([row.id, row.units]);
+  };
+  document.querySelector("form").dataset.ready = "true";
+</script>

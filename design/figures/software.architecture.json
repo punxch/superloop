@@ -1,0 +1,424 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Superloop  ·  软件模块架构  /  3.24–3.27 目标设计",
+    "locale": "zh-CN",
+    "output": ".archify/architecture-software-20261229-133011/software.html",
+    "quality_profile": "showcase",
+    "legend": {
+      "entries": {
+        "frontend": {
+          "label": "入口"
+        },
+        "backend": {
+          "label": "应用与领域模块"
+        },
+        "security": {
+          "label": "运行与验收约束"
+        },
+        "external": {
+          "label": "外部工具"
+        },
+        "database": {
+          "label": "存储接口"
+        }
+      }
+    }
+  },
+  "layout": {
+    "mode": "auto"
+  },
+  "components": [
+    {
+      "id": "ingress",
+      "type": "frontend",
+      "icon": "gateway",
+      "label": "指令入口",
+      "sublabel": "WorkBuddy 文件 · CLI",
+      "detail": "手机经桌面端投递，文件与本机命令共用协议校验。受限 MCP Server 仅预留。见设计 06 §3、07 §1。",
+      "pos": [
+        367,
+        40
+      ],
+      "size": [
+        215,
+        76
+      ]
+    },
+    {
+      "id": "app",
+      "type": "backend",
+      "icon": "sync",
+      "label": "应用协调器",
+      "sublabel": "读状态 · 提交决策",
+      "detail": "app 加载快照并向核心提供已验证的输入、策略与时钟。提交冲突时重新判定。见设计 07 §1。",
+      "emphasis": true,
+      "pos": [
+        367,
+        209
+      ],
+      "size": [
+        215,
+        88
+      ]
+    },
+    {
+      "id": "workflow",
+      "type": "backend",
+      "icon": "brain",
+      "label": "工作流状态机",
+      "sublabel": "分工 · 步骤 · 检查点",
+      "detail": "workflow 组合预算、恢复和验收规则，返回状态变化与待办。无文件、数据库或进程操作。见设计 06 §5。",
+      "emphasis": true,
+      "pos": [
+        44,
+        209
+      ],
+      "size": [
+        215,
+        76
+      ]
+    },
+    {
+      "id": "limits",
+      "type": "security",
+      "icon": "clock",
+      "label": "预算与恢复",
+      "sublabel": "额度不足停 · 写入不明对账",
+      "detail": "budget 决定预留、结算及停止。recovery 按操作证据选择补审、补验、重算或待复核。见设计 07 §5。",
+      "pos": [
+        44,
+        40
+      ],
+      "size": [
+        215,
+        76
+      ]
+    },
+    {
+      "id": "accept",
+      "type": "security",
+      "icon": "decision",
+      "label": "验收与返工",
+      "sublabel": "必检全过且未取消才可结单",
+      "detail": "acceptance 核对候选、角色和交付证据。业务失败按额度返工，证据冲突转复核。见设计 07 §4。",
+      "pos": [
+        44,
+        378
+      ],
+      "size": [
+        215,
+        76
+      ]
+    },
+    {
+      "id": "state",
+      "type": "database",
+      "icon": "database",
+      "label": "状态存储",
+      "sublabel": "StateStore · SQLite",
+      "detail": "监督器通过此接口提交状态、事件、待办和唯一回执。写事务不跨外部调用。见设计 06 §4。",
+      "pos": [
+        700,
+        40
+      ],
+      "size": [
+        215,
+        76
+      ]
+    },
+    {
+      "id": "artifacts",
+      "type": "database",
+      "icon": "bucket",
+      "label": "证据存储",
+      "sublabel": "ArtifactStore · 只读引用",
+      "detail": "大文件、补丁和报告按摘要封存。核对后在事务中引用，孤立文件不能证明成功。见设计 06 §4。",
+      "pos": [
+        700,
+        209
+      ],
+      "size": [
+        215,
+        76
+      ]
+    },
+    {
+      "id": "scheduler",
+      "type": "backend",
+      "icon": "active",
+      "label": "任务调度",
+      "sublabel": "已提交待办 · 单执行位",
+      "detail": "scheduler 仅分发已获准的待办。重试与换人条件在工作流内裁定。见设计 06 §3。",
+      "pos": [
+        367,
+        378
+      ],
+      "size": [
+        215,
+        76
+      ]
+    },
+    {
+      "id": "host",
+      "type": "security",
+      "icon": "lock",
+      "label": "进程与项目隔离",
+      "sublabel": "授权 · 限额 · 启停回收",
+      "detail": "process 与 isolation 核实代次、操作号、预算预留与目录范围，再启动获准操作，回传宿主观测。见设计 07 §5。",
+      "pos": [
+        700,
+        378
+      ],
+      "size": [
+        215,
+        88
+      ]
+    },
+    {
+      "id": "agents",
+      "type": "backend",
+      "icon": "bot",
+      "label": "AI 适配器",
+      "sublabel": "角色绑定 · A 或 B",
+      "detail": "AgentExecutor 选择角色，DelegationAdapter 保留 B 的真实委派证据。CLI 与 MCP Client 由传输模块封装。见设计 07 §3。",
+      "pos": [
+        44,
+        568
+      ],
+      "size": [
+        215,
+        76
+      ]
+    },
+    {
+      "id": "projects",
+      "type": "backend",
+      "icon": "tool",
+      "label": "工程与依赖适配器",
+      "sublabel": "项目登记 · 依赖锁",
+      "detail": "根据项目策略和必需能力选择工具并准备环境。缺项仅阻断受影响的路径。见设计 07 §2。",
+      "pos": [
+        367,
+        568
+      ],
+      "size": [
+        215,
+        76
+      ]
+    },
+    {
+      "id": "verifier",
+      "type": "security",
+      "icon": "search",
+      "label": "独立验收适配器",
+      "sublabel": "Verifier · 逐项取证",
+      "detail": "只接收冻结合同、只读候选及获准环境，返回逐项事实。无法改队列或签发成功。见设计 07 §4。",
+      "pos": [
+        700,
+        568
+      ],
+      "size": [
+        215,
+        76
+      ]
+    },
+    {
+      "id": "ai",
+      "type": "external",
+      "icon": "terminal",
+      "label": "外部 AI 执行器",
+      "sublabel": "Codex CLI · CodeBuddy CLI",
+      "detail": "A 用只读 Codex 生成编辑内容。B 为只读 Codex 委派受限 CodeBuddy。Claude Code 及其他执行器仅为扩展示例。见设计 07 §3。",
+      "pos": [
+        44,
+        735
+      ],
+      "size": [
+        215,
+        76
+      ]
+    },
+    {
+      "id": "tools",
+      "type": "external",
+      "icon": "server",
+      "label": "项目工具链",
+      "sublabel": "Python · Node.js · Rust",
+      "detail": "按登记启用编译器、数据库、Playwright 等工具。测试进程接触不到模型凭据或私有期望。见设计 07 §2、§4。",
+      "pos": [
+        700,
+        735
+      ],
+      "size": [
+        215,
+        76
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "id": "ingress-app",
+      "from": "ingress",
+      "to": "app",
+      "label": "标准命令",
+      "variant": "emphasis"
+    },
+    {
+      "id": "app-ingress",
+      "from": "app",
+      "to": "ingress",
+      "label": "只读视图",
+      "variant": "dashed"
+    },
+    {
+      "id": "app-workflow",
+      "from": "app",
+      "to": "workflow",
+      "label": "状态与事实",
+      "variant": "emphasis"
+    },
+    {
+      "id": "workflow-app",
+      "from": "workflow",
+      "to": "app",
+      "label": "变更与待办",
+      "variant": "emphasis"
+    },
+    {
+      "id": "workflow-limits",
+      "from": "workflow",
+      "to": "limits",
+      "label": "核算与恢复"
+    },
+    {
+      "id": "workflow-accept",
+      "from": "workflow",
+      "to": "accept",
+      "label": "核对证据"
+    },
+    {
+      "id": "app-state",
+      "from": "app",
+      "to": "state",
+      "label": "短事务提交",
+      "variant": "emphasis"
+    },
+    {
+      "id": "app-artifacts",
+      "from": "app",
+      "to": "artifacts",
+      "label": "封存与读取"
+    },
+    {
+      "id": "app-scheduler",
+      "from": "app",
+      "to": "scheduler",
+      "label": "提交后分发",
+      "variant": "emphasis"
+    },
+    {
+      "id": "scheduler-host",
+      "from": "scheduler",
+      "to": "host",
+      "label": "批准的操作",
+      "variant": "security"
+    },
+    {
+      "id": "host-app",
+      "from": "host",
+      "to": "app",
+      "label": "结果与用量",
+      "variant": "dashed",
+      "detail": "各适配器的输出经协议校验和宿主核对后回到应用层，由工作流判定下一步。见设计 07 §1。"
+    },
+    {
+      "id": "host-agents",
+      "from": "host",
+      "to": "agents",
+      "label": "开发或复审",
+      "variant": "emphasis"
+    },
+    {
+      "id": "host-projects",
+      "from": "host",
+      "to": "projects",
+      "label": "准备环境"
+    },
+    {
+      "id": "host-verifier",
+      "from": "host",
+      "to": "verifier",
+      "label": "仅验封存候选",
+      "variant": "security"
+    },
+    {
+      "id": "agents-ai",
+      "from": "agents",
+      "to": "ai",
+      "label": "CLI 或桥接",
+      "variant": "emphasis",
+      "detail": "transport 封装 CLI 调用、标准流协议或按需使用 MCP Client，不要求所有执行器经 MCP。见设计 07 §3。"
+    },
+    {
+      "id": "projects-tools",
+      "from": "projects",
+      "to": "tools",
+      "label": "核实版本"
+    },
+    {
+      "id": "verifier-tools",
+      "from": "verifier",
+      "to": "tools",
+      "label": "隔离测试",
+      "variant": "security"
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "纯决策 · core",
+      "wraps": [
+        "workflow",
+        "limits",
+        "accept"
+      ]
+    },
+    {
+      "kind": "region",
+      "label": "应用层 · app",
+      "wraps": [
+        "app",
+        "scheduler"
+      ]
+    },
+    {
+      "kind": "region",
+      "label": "可替换实现",
+      "wraps": [
+        "agents",
+        "projects",
+        "verifier"
+      ]
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "如何替换执行器？",
+      "items": [
+        "角色和协议分开登记。缺少 CodeBuddy 时阻止 B，A 可独立使用。",
+        "MCP Client 按需出站，入站 MCP Server 仅预留。"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "谁能签发成功回执？",
+      "items": [
+        "验收器只返回事实。核心核对全部必检项、身份和取消状态。",
+        "末步交付材料齐全后，监督器才可提交唯一成功回执。"
+      ]
+    }
+  ]
+}

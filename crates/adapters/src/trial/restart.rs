@@ -1,0 +1,358 @@
+use super::*;
+use Fact::*;
+use rustix::process::{Pid, test_kill_process_group};
+use std::{
+    os::unix::process::{CommandExt, ExitStatusExt},
+    process::{Command as Process, Stdio},
+    sync::mpsc,
+    time::Duration,
+};
+
+fn setup(spec: &Value, send: mpsc::Sender<Value>) -> Result<(PathBuf, PathBuf, step::Step)> {
+    let job = spec["run"].as_str().context("无操作号")?;
+    ensure!(superloop_contracts::desk::identifier(job) && job.starts_with('R'));
+    let root = std::env::current_dir()?;
+    let path = root.join("var/phase3-24c").join(job);
+    Ok((root, path, step::Step::from_value(spec.clone(), send)?))
+}
+
+fn fresh(spec: &Value, send: mpsc::Sender<Value>, mode: Mode) -> Result<Lab> {
+    ensure!(spec["mode"] == json!(mode));
+    let (root, path, step) = setup(spec, send)?;
+    fs::create_dir(&path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+    let mut lab = Lab::setup(root, path, Some(step))?;
+    lab.preflight()?;
+    lab.start(mode)?;
+    Ok(lab)
+}
+
+fn gone(id: u64) -> Result<()> {
+    let pgid = Pid::from_raw(id.try_into()?).context("进程组无效")?;
+    ensure!(
+        id > 1 && test_kill_process_group(pgid) == Err(rustix::io::Errno::SRCH),
+        "未确认旧进程组退出"
+    );
+    Ok(())
+}
+
+fn verify_files(lab: &Lab) -> Result<()> {
+    lab.check_tools()?;
+    let p = &lab.path;
+    let v = p.join("vault");
+    ensure!(!v.join("cancel").try_exists()? && !lab.state.cancelled && !lab.state.frozen);
+    ensure!(hash(v.join("contract.json"))? == lab.contract["contract_ref"]);
+    let permit = hash(v.join("permit.json"))?;
+    let grant = json_file(&v.join("permit.json"))?;
+    ensure!(
+        grant["job_id"] == lab.job
+            && grant["contract_ref"] == lab.contract["contract_ref"]
+            && grant["epoch"] == lab.state.epoch
+            && grant["mode"] == json!(lab.state.mode)
+    );
+    ensure!(fs::read_to_string(v.join("revoked"))? == permit);
+    if lab.state.grant_used {
+        ensure!(fs::read_to_string(v.join("used"))? == permit);
+        let writer = json_file(&v.join("written.json"))?;
+        ensure!(writer["permit_ref"] == permit && writer["writer_closed"] == true);
+        gone(writer["pgid"].as_u64().context("缺少写入组")?)?;
+        for name in ["sealed", "repo"] {
+            ensure!(
+                Some(&hash(p.join(name).join("units.py"))?) == lab.state.candidate.as_ref()
+                    && hash(p.join(name).join("check.py"))? == lab.contract["public_ref"]
+            );
+        }
+        ensure!(
+            writer["candidate_ref"] == json!(lab.state.candidate) && writer["job_id"] == lab.job
+        );
+    } else {
+        ensure!(
+            !v.join("used").try_exists()?
+                && !v.join("written.json").try_exists()?
+                && !p.join("sealed").try_exists()?
+        );
+        for (k, original) in [("units.py", "baseline_ref"), ("check.py", "public_ref")] {
+            ensure!(hash(p.join("repo").join(k))? == lab.contract[original]);
+        }
+    }
+    let target = File::open(p.join("repo/units.py"))?;
+    target.try_lock()?;
+    Ok(())
+}
+
+fn reopen(spec: &Value, send: mpsc::Sender<Value>) -> Result<Lab> {
+    let (root, path, step) = setup(spec, send)?;
+    let v = path.join("vault");
+    ensure!(v.canonicalize()? == v);
+    let db = Connection::open_with_flags(
+        v.join("supervisor.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;")?;
+    let (revision, record): (i64, String) = db.query_row(
+        "SELECT revision,data FROM events ORDER BY revision DESC LIMIT 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let state: State = serde_json::from_value(
+        serde_json::from_str::<Value>(&record)?["decision"]["state"].clone(),
+    )?;
+    let mut contract = json_file(&v.join("contract.json"))?;
+    contract["contract_ref"] = json!(hash(v.join("contract.json"))?);
+    ensure!(contract["contract_ref"] == json!(state.contract));
+    contract
+        .as_object_mut()
+        .context("合同无效")?
+        .remove("private");
+    let mut tools = BTreeMap::new();
+    let mut threads = BTreeSet::new();
+    let mut calls = 0u64;
+    let job = spec["run"].as_str().unwrap().to_string();
+    {
+        let mut stmt = db.prepare("SELECT data FROM observations ORDER BY rowid")?;
+        for raw in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            let event: Value = serde_json::from_str(&raw?)?;
+            if let Some(tool) = event["tool"].as_str() {
+                let name = root.join(tool);
+                let sha = event["sha256"].as_str().context("未登记")?;
+                ensure!(tools.insert(name, sha.into()).is_none());
+            }
+            if event.get("call_id").is_some() {
+                calls += 1;
+                ensure!(
+                    event["call_id"] == format!("{job}-call-{calls}")
+                        && event["exit"] == 0
+                        && event["group_closed"] == true
+                );
+                gone(event["pgid"].as_u64().context("缺少退出信息")?)?;
+                if let Some(t) = event["result"]["thread"].as_str() {
+                    ensure!(threads.insert(t.to_owned()));
+                }
+                if event["action"] == "seal" {
+                    ensure!(event["result"]["diff_ref"] == hash(path.join("diff.patch"))?);
+                }
+            }
+        }
+    }
+    ensure!(!tools.is_empty() && db.query_row("SELECT count(*)=?1 AND count(actual)=count(*) AND count(end)=count(*) AND max(exit)=0 AND sum(actual)<=500000 AND NOT EXISTS(SELECT 1 FROM proof) AND NOT EXISTS(SELECT 1 FROM trial_receipt) FROM calls",[i64::try_from(calls)?],|r|r.get::<_,bool>(0))?);
+    let lab = Lab {
+        root,
+        path,
+        db,
+        state,
+        job,
+        calls,
+        revision: revision.try_into()?,
+        threads,
+        tools,
+        contract,
+        step: Some(step),
+    };
+    verify_files(&lab)?;
+    Ok(lab)
+}
+
+fn recover(lab: &mut Lab, facts: Vec<Fact>, effect: Effect) -> Result<Value> {
+    lab.state.phase = Phase::Recovering;
+    lab.apply(Command::new(Kind::Recover), facts, effect)?;
+    let data: String = lab.db.query_row(
+        "SELECT data FROM events WHERE revision=?1",
+        [i64::try_from(lab.revision)?],
+        |r| r.get(0),
+    )?;
+    Ok(serde_json::from_str::<Value>(&data)?["decision"].clone())
+}
+
+pub(crate) fn seal(spec: &Value, tx: mpsc::Sender<Value>) -> Result<Value> {
+    let mut lab = fresh(spec, tx, Mode::B)?;
+    let (_, candidate) = match lab.delegated_candidate() {
+        Ok(value) => value,
+        Err(e) => {
+            lab.quarantine()?;
+            lab.archive()?;
+            return Err(e);
+        }
+    };
+    verify_files(&lab)?;
+    Ok(
+        json!({"candidate":candidate,"contract":lab.state.contract,"calls":lab.calls,"revision":lab.revision}),
+    )
+}
+
+pub(crate) fn review(spec: &Value, tx: mpsc::Sender<Value>) -> Result<Value> {
+    let mut lab = reopen(spec, tx)?;
+    ensure!(lab.state.phase == Phase::Reviewing && lab.state.delegated && lab.state.grant_used);
+    let candidate = lab.state.candidate.clone().context("无候选")?;
+    let leader: String = lab.db.query_row(
+        "SELECT data FROM observations WHERE json_extract(data,'$.action')='delegate'",
+        [],
+        |r| r.get(0),
+    )?;
+    let result = &serde_json::from_str::<Value>(&leader)?["result"];
+    let inspection = delegation::inspect(result, &candidate)?;
+    ensure!(
+        inspection.last() == Some(&ReviewAfterDelivery)
+            && result["writer"] == json_file(&lab.path.join("vault/written.json"))?
+    );
+    let decision = recover(
+        &mut lab,
+        vec![
+            CandidateSealed,
+            WriterExitVerified,
+            NoRoleConfirmation,
+            DelegationVerified,
+            DeliveryVerified,
+        ],
+        Effect::Review,
+    )?;
+    let mut inspect = Command::new(Kind::Inspect);
+    inspect.mode = Some(Mode::B);
+    lab.apply(inspect, inspection, Effect::PreserveEvidence)?;
+    lab.review(
+        "rereview",
+        &candidate,
+        vec![DelegationVerified, DeliveryVerified],
+    )?;
+    let path = lab.path.clone();
+    let (facts, _) = lab.check_report(&path, false)?.context("验收中断")?;
+    complete_report(&lab.state, facts)?;
+    let row: String = lab.db.query_row(
+        "SELECT data FROM observations ORDER BY rowid DESC LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
+    let report = serde_json::from_str::<Value>(&row)?["result"].clone();
+    let file = path.join("report.pending");
+    create(&file, &report)?;
+    Ok(
+        json!({"decision":decision,"report":hash(file)?,"op":report["operation_id"],"generation":lab.state.verification}),
+    )
+}
+
+pub(crate) fn verify(
+    spec: &Value,
+    tx: mpsc::Sender<Value>,
+    expected: &Value,
+) -> Result<(Value, Value)> {
+    let mut lab = reopen(spec, tx)?;
+    ensure!(lab.state.phase == Phase::Verifying && lab.state.grant_used);
+    let path = lab.path.join("report.pending");
+    ensure!(&hash(&path)? == expected);
+    let report: Report = serde_json::from_value(json_file(&path)?)?;
+    ensure!(
+        report.binding.job_id == lab.job
+            && Some(&report.binding.candidate_ref) == lab.state.candidate.as_ref()
+            && Some(&report.binding.contract_ref) == lab.state.contract.as_ref()
+    );
+    let decision = recover(
+        &mut lab,
+        vec![
+            CandidateSealed,
+            ReviewOk,
+            ReportFileOnly,
+            NoProofCommit,
+            InputsMatch,
+        ],
+        Effect::Reverify,
+    )?;
+    fs::rename(path, lab.path.join("vault/report.isolated"))?;
+    let result = lab.accept_step()?;
+    ensure!(result["status"] == "pass");
+    lab.archive()?;
+    Ok((decision, result))
+}
+
+fn interrupt_cli(dir: &Path) -> Result<Value> {
+    use rustix::process::{Signal, kill_process_group};
+    let home = tempfile::Builder::new().prefix("cli-").tempdir_in(dir)?;
+    let mut child = Process::new("/opt/homebrew/bin/codex")
+        .args([
+            "exec",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--sandbox",
+            "read-only",
+            "-",
+        ])
+        .current_dir(home.path())
+        .env_clear()
+        .env("HOME", home.path())
+        .env("CODEX_HOME", home.path())
+        .env("PATH", "/opt/homebrew/bin:/usr/bin:/bin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    let id = child.id();
+    std::thread::sleep(Duration::from_millis(700));
+    ensure!(child.try_wait()?.is_none(), "空输入 CLI 提早退出");
+    kill_process_group(
+        Pid::from_raw(id.try_into()?).context("无效进程组")?,
+        Signal::KILL,
+    )?;
+    let status = child.wait()?;
+    ensure!(status.signal() == Some(9));
+    gone(id.into())?;
+    Ok(
+        json!({"tool":"codex","pgid":id,"signal":status.signal(),"sent_bytes":0,"group_closed":true}),
+    )
+}
+
+pub(crate) fn interrupt(spec: &Value, tx: mpsc::Sender<Value>) -> Result<Value> {
+    let lab = fresh(spec, tx, Mode::A)?;
+    let cli = interrupt_cli(&lab.path)?;
+    let permit = lab.permit(Mode::A)?;
+    let dir = &lab.path;
+    let mut child = Process::new(PY)
+        .arg("-IBS")
+        .arg(lab.root.join("extensions/phase3-24c/grant.py"))
+        .arg(dir)
+        .arg("write")
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/opt/homebrew/bin")
+        .env("HOME", "/var/empty")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    let pid = child.id();
+    std::thread::sleep(Duration::from_millis(400));
+    ensure!(child.try_wait()?.is_none(), "写入进程提早退出");
+    child.kill()?;
+    let status = child.wait()?;
+    gone(pid.into())?;
+    ensure!(status.signal() == Some(9));
+    let v = dir.join("vault");
+    let revoked = File::create_new(v.join("revoked"))?;
+    std::io::Write::write_all(&mut &revoked, hash(v.join("permit.json"))?.as_bytes())?;
+    revoked.sync_all()?;
+    verify_files(&lab)?;
+    let exit = json!({"cli":cli,"pgid":pid,"signal":status.signal(),"writer_closed":true,"sent_bytes":0,"operation":permit["operation_id"],"call":permit["call_id"],"contract":lab.state.contract});
+    lab.observe(json!({"interrupted_before_input":exit}))?;
+    Ok(exit)
+}
+
+pub(crate) fn clean(spec: &Value, tx: mpsc::Sender<Value>, exit: &Value) -> Result<Value> {
+    let mut lab = reopen(spec, tx)?;
+    ensure!(
+        lab.state.phase == Phase::Running
+            && !lab.state.grant_used
+            && exit["signal"] == 9
+            && exit["sent_bytes"] == 0
+    );
+    gone(exit["pgid"].as_u64().context("写入者不明")?)?;
+    let d = recover(
+        &mut lab,
+        vec![
+            WriterExited,
+            GrantUnused,
+            NoEffectConfirmed,
+            BudgetAvailable,
+        ],
+        Effect::RetryAuthor,
+    )?;
+    lab.archive()?;
+    Ok(d)
+}

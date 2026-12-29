@@ -1,0 +1,55 @@
+# Superloop
+
+Superloop 在本机调度 AI 开发任务。监督器把请求写入 SQLite 队列，限制可写文件和用量，独立验收候选副本，交付补丁和报告。
+
+**当前试用版 0.3.27+1** 只接受五类登记的临时工程和内置 `units` 样本。手动启动，一次执行一个步骤。WorkBuddy 桌面直连和真实工程入口保持关闭。
+
+[设计目录](design/README.md) · [路线图](ROADMAP.md) · [试用指南](packaging/GUIDE.md)
+
+## 从源码构建
+
+使用支持 Rust 2024 的工具链。以下命令在仓库根目录执行，不调用模型。第一次构建需要 Cargo 能取得锁定的依赖。
+
+```sh
+cargo test --workspace --locked
+cargo build --workspace --release --locked
+./target/release/superloop --version
+./target/release/superloop --help
+```
+
+默认测试覆盖独立于本机历史数据的行为。需要原始存档的回放保留了 `#[ignore]` 标记和来源说明。有配套本地资料时，可用 `cargo test --workspace --locked -- --include-ignored` 运行完整套件。
+
+## 打包与诊断
+
+在登记的 Apple 芯片 Mac 上使用 Python 3.14。打包命令把程序、清单、指南和固定样本写到 `var/` 下的新目录，输出目录路径。诊断不会派单。
+
+将下方的 `示例卷` 换成已登记的外置卷名。每个运行试用程序的终端都要设置 `SUPERLOOP_VOLUME`，只填卷名。未设置或挂载位置不符时，卷检查失败。
+
+```sh
+export SUPERLOOP_VOLUME='示例卷'
+pilot_root=$(python3.14 -IBS packaging/package.py)
+(cd "$pilot_root" && ./releases/0.3.27+1/superloop pilot doctor)
+```
+
+试用程序核对安装路径、文件摘要、指定外置卷的挂载位置和本机工具路径。A 依赖 Codex CLI。B 还需要 CodeBuddy CLI、Node、Bridge 和 Agent Rack。登录凭据、第三方工具和旧版安装均由本机提供。新解包目录缺少 B 的桥接依赖时，诊断会列出缺项。**实际派单会消耗模型额度。** 激活、派单、取件和回退见[操作指南](packaging/GUIDE.md)。
+
+## 两种分工
+
+| 模式 | 开发与复核 |
+|---|---|
+| A | 只读 Codex 生成内容，独立写入程序凭一次授权落盘，另一个只读会话复核差异和公开测试。 |
+| B | Codex 主控通过 Bridge 委派 CodeBuddy 在受限副本写入，再复核实际差异和公开测试。 |
+
+监督器确认写入者退出并封存候选。只有独立验收通过且交付证据齐全，队列才签发成功回执。最近五轮配对演练的范围与结果见[3.27 评估](design/08-migration.md#327-五轮配对与性能复核)。
+
+## 仓库结构
+
+| 路径 | 用途 |
+|---|---|
+| [crates](crates/) | Rust 工作区。包含决策核心、契约、应用调度、适配器和命令行入口。 |
+| [extensions](extensions/) | 执行器、写入授权、工程准备和独立验收所需的适配文件。 |
+| [tests](tests/) | 试用版使用的固定样本和依赖锁。保留清单中的原路径。 |
+| [packaging](packaging/) | [资源清单](packaging/assets.txt)、打包程序和试用指南。 |
+| [design](design/README.md) | 当前设计、两张架构图、接口契约、迁移记录与早期方案。 |
+
+本机的 `archive/`、`desk/`、`releases/`、`var/`、`target/` 和分阶段试验工具不随 Git 分发。保留本机历史证据和运行区，避免用清理命令删除它们。

@@ -1,0 +1,304 @@
+use super::*;
+use rusqlite::{Connection, OpenFlags};
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Pilot {
+    dev: u64,
+    ino: u64,
+}
+
+impl Pilot {
+    fn identity(path: &Path) -> Result<Self> {
+        let m = path.symlink_metadata()?;
+        ensure!(m.is_file() && m.nlink() == 1 && path.canonicalize()? == path);
+        Ok(Self {
+            dev: m.dev(),
+            ino: m.ino(),
+        })
+    }
+
+    fn stamp(self) -> Value {
+        json!({"dev": self.dev, "ino": self.ino})
+    }
+
+    pub(super) fn accepting(self, dir: &Path, window: &str) -> Result<bool> {
+        crate::pilot::check_runtime(dir, window)?;
+        ensure!(
+            Self::identity(&dir.join("queue.sqlite3"))? == self,
+            "队列身份改变"
+        );
+        Ok(!dir.join("STOP").try_exists()?)
+    }
+}
+
+pub(super) fn archive(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(path)?;
+    Ok(())
+}
+
+pub(crate) fn pilot_card(store: &Store, open: bool) -> Result<String> {
+    let mut card = store.view(open)?.replacen("3.24d", "3.27", 1);
+    if !open && !store.book.ready.is_empty() {
+        card.push_str(&format!(
+            "\n入口已关闭，队列中暂存的任务不会自动执行 {:?}\n",
+            store.book.ready
+        ));
+    }
+    Ok(card)
+}
+
+pub(super) fn publish(store: &Store, dir: &Path, open: bool) -> Result<()> {
+    let open = open && !store.book.frozen && !dir.join("STOP").try_exists()?;
+    let card = pilot_card(store, open)?;
+    crate::pilot::save(
+        &dir.join("status.json"),
+        &json!({
+                "window": store.window, "pid": std::process::id(), "open": open,
+                "book": store.book, "card": card
+        }),
+    )?;
+    let path = dir.join("cards").join(format!("{:04}.md", store.book.seq));
+    if !path.try_exists()? {
+        archive(&path, card.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn reopen(path: &Path, window: &str, pilot: Pilot) -> Result<Store> {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;")?;
+    ensure!(db.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))? == "ok");
+    let book = crate::pilot::backup::audit(&db, window, None)?;
+    let stamp: String = db.query_row(
+        "SELECT detail FROM events WHERE seq=1 AND kind='open'",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        serde_json::from_str::<Value>(&stamp)? == pilot.stamp(),
+        "队列身份改变"
+    );
+    ensure!(
+        !book.frozen
+            && book.jobs.values().all(|j| !j.state.frozen)
+            && db.query_row(
+                "SELECT count(*)=?1 AND count(finished)=count(*) AND count(result)=count(*)
+                    AND count(*)=count(CASE WHEN json_extract(result,'$.run')=run
+                    AND json_extract(result,'$.status') IN ('pass','retry','cancelled') THEN 1 END)
+                 FROM attempts",
+                [i64::try_from(book.launches)?],
+                |row| row.get::<_, bool>(0)
+            )?,
+        "执行结果未决，拒绝重启"
+    );
+    ensure!(ready(&book).corrupt.is_empty(), "凭证摘要不符");
+    Ok(Store {
+        db,
+        book,
+        window: window.into(),
+    })
+}
+
+fn recover_request_archive(path: &Path, window: &str, event: &Value) -> Result<()> {
+    let request = Request {
+        protocol_version: 1,
+        window: window.into(),
+        request_id: field(event, "id")?.into(),
+        session: field(event, "session")?.into(),
+        op: serde_json::from_value(event["op"].clone())?,
+    };
+    if path.try_exists()? {
+        let saved: Request = serde_json::from_slice(&valid_file(path)?)?;
+        ensure!(json!(request) == json!(saved), "原收件归档冲突");
+        return Ok(());
+    }
+    archive(path, &serde_json::to_vec(&request)?)
+}
+
+pub(super) fn allowed(r: &Request) -> bool {
+    use superloop_contracts::desk::{Action, Control};
+    r.session == "pilot"
+        && match &r.op {
+            Action::Submit { order } => {
+                let [step] = order.steps.as_slice() else {
+                    return false;
+                };
+                order.valid()
+                    && step.delay == 0
+                    && !step.challenge
+                    && !order.hold
+                    && match order.text.strip_prefix("project/") {
+                        Some(alias) => {
+                            order.name == format!("project_{alias}")
+                                && crate::projects::pilot::spec(alias, order.mode)
+                                    .is_ok_and(|(limit, _)| step.limit == limit)
+                                && crate::pilot::project_ready(alias)
+                        }
+                        None => {
+                            order.name == format!("临时限幅{}", step.limit)
+                                && order.text == format!("按件限幅 {}", step.limit)
+                        }
+                    }
+            }
+            Action::Control {
+                action,
+                job_id: Some(job),
+                name: None,
+                next: None,
+                ..
+            } => {
+                identifier(job)
+                    && matches!(action, Control::Pause | Control::Resume | Control::Cancel)
+            }
+            _ => false,
+        }
+}
+
+fn restore_inbox(store: &Store, dir: &Path, pilot: Pilot) -> Result<Inbox> {
+    let mut inbox = Inbox {
+        pilot: Some(pilot),
+        ..Inbox::default()
+    };
+    let mut q = store.db.prepare(
+        "SELECT e.kind,e.detail,d.file FROM events e LEFT JOIN deliveries d ON d.seq=e.seq
+         WHERE e.kind IN ('request','reject') ORDER BY e.seq",
+    )?;
+    let mut rows = q.query([])?;
+    while let Some(row) = rows.next()? {
+        let event: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        let file = field(&event, "file")?;
+        ensure!(
+            file.strip_suffix(".txt").is_some_and(identifier) && inbox.seen.insert(file.into())
+        );
+        if row.get::<_, String>(0)? == "request" {
+            ensure!(row.get::<_, String>(2)? == file, "投递记录不一致");
+            recover_request_archive(&dir.join("requests").join(file), &store.window, &event)?;
+        }
+    }
+    Ok(inbox)
+}
+
+fn start(dir: &Path, window: &str, restart: bool) -> Result<(Store, Inbox)> {
+    let path = dir.join("queue.sqlite3");
+    if restart {
+        ensure!(!dir.join("STOP").try_exists()?, "入口已关闭");
+        let pilot = Pilot::identity(&path)?;
+        let mut store = reopen(&path, window, pilot)?;
+        let inbox = restore_inbox(&store, dir, pilot)?;
+        store.commit(
+            "restart",
+            json!({"pid":std::process::id()}),
+            store.book.clone(),
+        )?;
+        Ok((store, inbox))
+    } else {
+        File::create_new(&path)?;
+        let mut store = Store::open(&path, window.into())?;
+        let pilot = Pilot::identity(&path)?;
+        store.commit("open", pilot.stamp(), store.book.clone())?;
+        Ok((
+            store,
+            Inbox {
+                pilot: Some(pilot),
+                ..Inbox::default()
+            },
+        ))
+    }
+}
+
+pub(crate) fn serve_pilot(dir: &Path, window: &str, restart: bool) -> Result<()> {
+    crate::pilot::check_runtime(dir, window)?;
+    let (mut store, inbox) = start(dir, window, restart)?;
+    let outcome = drive(&mut store, dir, inbox);
+    store.commit(
+        "close",
+        json!({"clean":outcome.is_ok() && !store.book.frozen, "held":store.book.ready}),
+        store.book.clone(),
+    )?;
+    publish(&store, dir, false)?;
+    outcome?;
+    ensure!(!store.book.frozen, "执行位已隔离");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Result<(tempfile::TempDir, PathBuf, Store)> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().canonicalize()?;
+        for name in ["inbox", "requests", "cards"] {
+            fs::create_dir(dir.join(name))?;
+        }
+        let (mut store, _) = start(&dir, "sample", false)?;
+        let request = json!({
+            "protocol_version":1,"window":"sample","request_id":"r1","session":"local",
+            "op":{"type":"submit","order":{"name":"甲","text":"逐项限幅","mode":"A","steps":[{"limit":13}]}}
+        });
+        fs::write(dir.join("inbox/one.txt"), request.to_string())?;
+        store.accept(
+            "one.txt",
+            serde_json::from_value(request)?,
+            &Ready::default(),
+        )?;
+        Ok((tmp, dir, store))
+    }
+
+    #[test]
+    fn restart_recovers_delivery_and_rejection_before_archival() -> Result<()> {
+        let (_tmp, dir, mut store) = sample()?;
+        fs::write(dir.join("inbox/bad.txt"), "bad")?;
+        store.commit("reject", json!({"file":"bad.txt"}), store.book.clone())?;
+        drop(store);
+        let (mut store, mut inbox) = start(&dir, "sample", true)?;
+        let request: Request = serde_json::from_slice(&fs::read(dir.join("requests/one.txt"))?)?;
+        assert_eq!(request.request_id, "r1");
+        inbox.scan(&mut store, &dir.join("inbox"), &dir, |_| panic!("replayed"))?;
+        assert!(inbox.pending.is_empty());
+        assert_eq!(store.book.jobs.len(), 1);
+        publish(&store, &dir, true)?;
+        File::create_new(dir.join("STOP"))?;
+        publish(&store, &dir, true)?;
+        let status: Value = serde_json::from_slice(&fs::read(dir.join("status.json"))?)?;
+        assert_eq!(status["open"], false);
+        assert_eq!(status["book"]["ready"], json!(["J001"]));
+        assert!(field(&status, "card")?.contains("3.27"));
+        assert!(field(&status, "card")?.contains("不会自动执行"));
+        drop(store);
+        assert!(start(&dir, "sample", true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn restart_rejects_wrong_window_unresolved_attempt_and_incomplete_events() -> Result<()> {
+        let (_tmp, dir, mut store) = sample()?;
+        assert!(start(&dir, "another", true).is_err());
+        let mut next = store.book.clone();
+        let flight = next
+            .claim(
+                "sample",
+                &Ready {
+                    a: true,
+                    ..Ready::default()
+                },
+            )
+            .unwrap();
+        store.commit("claim", json!(flight), next)?;
+        drop(store);
+        assert!(start(&dir, "sample", true).is_err());
+        let (_tmp, dir, store) = sample()?;
+        store
+            .db
+            .execute("UPDATE events SET seq=3 WHERE seq=2", [])?;
+        drop(store);
+        assert!(start(&dir, "sample", true).is_err());
+        Ok(())
+    }
+}

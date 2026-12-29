@@ -1,0 +1,365 @@
+use super::*;
+
+const NO_DIFF: &str = "CVhn7ZV9uai";
+const TIMEOUT: &str = "Cr6vL6CpWdN";
+
+fn replay(batch: &str, change: impl FnOnce(&mut Lab, &Path) -> Result<()>) -> Result<Value> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let source = root.join("archive/phase3-25/rejected").join(batch);
+    let evidence = json_file(&source.join("evidence.json"))?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join(format!("{batch}-pure-S1-T1"));
+    let repo = path.join("repo");
+    let output = path.join("output");
+    fs::create_dir_all(&repo)?;
+    fs::create_dir(&output)?;
+    let mut lab = Lab::setup(dir.path().into(), path.clone(), None)?;
+    lab.state.phase = Phase::Running;
+    lab.state.mode = Some(Mode::B);
+    lab.calls = 6;
+    lab.contract = evidence["contract"].clone();
+    fs::copy(
+        root.join("tests/phase3-25/projects/pure/units.py"),
+        repo.join("units.py"),
+    )?;
+    fs::write(repo.join("check.py"), "")?;
+    lab.permit(Mode::B)?;
+    for name in [
+        "usage.json",
+        "activity.jsonl",
+        "leader-error.json",
+        "units.py",
+    ] {
+        fs::copy(source.join(name), output.join(name))?;
+    }
+    if batch == TIMEOUT {
+        let permit = hash(path.join("vault/permit.json"))?;
+        fs::write(output.join("used"), &permit)?;
+        let mut end = json_file(&source.join("buddy-ended.json"))?;
+        end["permit_ref"] = json!(permit);
+        end["step_id"] = json!("units");
+        end["attempt_id"] = json!("first");
+        create(&output.join("buddy-ended.json"), &end)?;
+        for key in ["error", "ended_ns", "exit"] {
+            end.as_object_mut().unwrap().remove(key);
+        }
+        end["writer_closed"] = json!(false);
+        create(&output.join("buddy-started.json"), &end)?;
+        let mut bridge = json_file(&source.join("bridge.jsonl"))?;
+        bridge["cwd"] = json!(repo);
+        create(&output.join("bridge.jsonl"), &bridge)?;
+    }
+    let adapter = "extensions/phase3-24c/delegate.py";
+    fs::create_dir_all(lab.root.join("extensions/phase3-24c"))?;
+    fs::write(
+        lab.root.join(adapter),
+        r#"import sys
+from pathlib import Path
+sys.stdin.read()
+for p in Path("output").iterdir():
+    p.replace(Path("repo" if p.name == "units.py" else "vault") / p.name)
+sys.exit(Path("diagnostic").read_text() if Path("diagnostic").exists() else "rack_exit")
+"#,
+    )?;
+    lab.register(adapter)?;
+    change(&mut lab, &output)?;
+    let err = lab.call("delegate", "delegate", Value::Null).unwrap_err();
+    assert!(!err.to_string().contains("PRIVATE_MARKER"));
+    lab.quarantine()?;
+    lab.archive()?;
+    let saved = json_file(&path.join("evidence.json"))?;
+    assert!(!saved.to_string().contains("PRIVATE_MARKER"));
+    assert_eq!(saved["proofs"], json!([]));
+    assert_eq!(saved["trial_receipts"], json!([]));
+    let calls = saved["observations"].as_array().unwrap();
+    assert_eq!(calls.last().unwrap()["retry"], false);
+    let call = calls.iter().find(|r| r["action"] == "delegate").unwrap();
+    assert_eq!(call["exit"], 1);
+    assert_eq!(call["reserved"], 200000);
+    let billed: i64 = lab
+        .db
+        .query_row("SELECT coalesce(actual,reserved) FROM calls", [], |r| {
+            r.get(0)
+        })?;
+    assert_eq!(billed, call["actual"].as_i64().unwrap_or(200000));
+    assert_eq!(
+        saved["unsettled"].as_array().unwrap().len(),
+        usize::from(call["actual"].is_null())
+    );
+    Ok(call.clone())
+}
+
+#[test]
+#[ignore = "requires local phase3-25 archive"]
+fn worker_timeout_with_unchanged_target_keeps_the_reservation() -> Result<()> {
+    let call = replay(TIMEOUT, |lab, output| {
+        fs::copy(lab.path.join("repo/units.py"), output.join("units.py"))?;
+        fs::write(output.join("leader-error.json"), br#"{"error":"no_diff"}"#)?;
+        Ok(())
+    })?;
+    assert_eq!(call["actual"], Value::Null);
+    assert_eq!(
+        call["result"],
+        json!({"stage":"worker_timeout","leader_tokens":28780})
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires local phase3-25 archive"]
+fn contradictory_evidence_never_releases_a_reservation() -> Result<()> {
+    for name in [
+        "used",
+        "buddy-started.json",
+        "buddy-meter.json",
+        "bridge.jsonl",
+        "written.json",
+        "units.py",
+        "activity.jsonl",
+        "diagnostic",
+    ] {
+        let call = replay(NO_DIFF, |lab, output| {
+            let dir = if name == "diagnostic" {
+                &lab.path
+            } else {
+                output
+            };
+            fs::write(dir.join(name), "PRIVATE_MARKER")?;
+            Ok(())
+        })?;
+        assert_eq!(call["actual"], Value::Null, "{name}");
+        assert_eq!(
+            call["result"],
+            json!({"stage":"unknown","leader_tokens":18818})
+        );
+    }
+    let call = replay(TIMEOUT, |_, output| {
+        fs::write(output.join("used"), "another-permit")?;
+        Ok(())
+    })?;
+    assert_eq!(
+        call["result"],
+        json!({"stage":"unknown","leader_tokens":28780})
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires local phase3-25 archive"]
+fn untrusted_or_missing_usage_is_never_charged_as_zero() -> Result<()> {
+    for case in [
+        "stale",
+        "missing",
+        "linked",
+        "reused",
+        "cached",
+        "overflow",
+        "negative",
+        "wrong_permit",
+    ] {
+        let call = replay(NO_DIFF, |lab, output| {
+            let path = output.join("usage.json");
+            let mut turn = json_file(&path)?;
+            match case {
+                "stale" => {
+                    fs::copy(path, lab.path.join("vault/usage.json"))?;
+                }
+                "missing" => {
+                    fs::rename(path, lab.path.join("other"))?;
+                }
+                "linked" => {
+                    let other = lab.path.join("other");
+                    fs::rename(&path, &other)?;
+                    std::os::unix::fs::symlink(other, path)?;
+                }
+                "reused" => {
+                    lab.threads
+                        .insert(turn["thread"].as_str().unwrap().to_owned());
+                }
+                "wrong_permit" => {
+                    fs::write(output.join("permit.json"), "{}")?;
+                }
+                invalid => {
+                    match invalid {
+                        "cached" => turn["usage"]["cached_input_tokens"] = json!(99999),
+                        "overflow" => turn["usage"]["input_tokens"] = json!(u64::MAX),
+                        "negative" => turn["usage"]["output_tokens"] = json!(-1),
+                        _ => unreachable!(),
+                    }
+                    fs::write(path, serde_json::to_vec(&turn)?)?;
+                }
+            }
+            Ok(())
+        })?;
+        assert_eq!(call["actual"], Value::Null, "{case}");
+        assert_eq!(
+            call["result"],
+            json!({"stage":"unknown","leader_tokens":null})
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires local phase3-25 archive"]
+fn rejected_delegates_only_settle_proven_leader_only_calls() -> Result<()> {
+    for (batch, tokens, stage, actual) in [
+        (NO_DIFF, 18818, "no_diff", Some(18818)),
+        ("Cgp2McnNrwU", 18780, "no_diff", Some(18780)),
+        (TIMEOUT, 28780, "written_timeout", None),
+    ] {
+        let call = replay(batch, |_, _| Ok(()))?;
+        assert_eq!(call["actual"], json!(actual));
+        assert_eq!(
+            call["result"],
+            json!({"stage":stage,"leader_tokens":tokens})
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires local phase3-25 archive"]
+fn cancelling_with_a_partial_meter_keeps_the_reservation() -> Result<()> {
+    for conflict in [false, true] {
+        let call = replay(TIMEOUT, |lab, output| {
+            let mut end = json_file(&output.join("buddy-ended.json"))?;
+            end["error"] = json!("revoked");
+            let replacement = lab.path.join("new-end.json");
+            create(&replacement, &end)?;
+            fs::rename(replacement, output.join("buddy-ended.json"))?;
+            fs::write(output.join("cancel"), "")?;
+            let mut meter = json_file(&output.join("buddy-started.json"))?;
+            meter["state"] = json!("provisional");
+            meter["observations"] =
+                json!([{"type":"assistant","usage":{"input_tokens":811,"output_tokens":12}}]);
+            if conflict {
+                meter["call_id"] = json!("different");
+            }
+            create(&output.join("buddy-meter.json"), &meter)?;
+            Ok(())
+        })?;
+        assert_eq!(call["actual"], Value::Null);
+        assert_eq!(call["result"]["stage"], "worker_interrupted");
+        assert_eq!(call["result"]["leader_tokens"], 28780);
+        assert_eq!(call["result"]["meter_ref"].is_string(), !conflict);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires local phase3-25 archive"]
+fn bridge_timeout_requires_an_unspent_grant_and_no_writer() -> Result<()> {
+    for fault in [
+        "none",
+        "used",
+        "buddy-started.json",
+        "buddy-meter.json",
+        "buddy-ended.json",
+        "identity",
+        "outcome",
+    ] {
+        let call = replay(NO_DIFF, |lab, output| {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../archive/phase3-25-identity/series/rejected/Cgkj68bY47O/vault");
+            fs::rename(output.join("units.py"), lab.path.join("unused-source"))?;
+            let mut bridge = json_file(&dir.join("bridge.jsonl"))?;
+            bridge["cwd"] = json!(lab.path.join("repo"));
+            bridge["task_label"] = json!(format!("sl324-{}", lab.job.to_lowercase()));
+            match fault {
+                "none" => (),
+                "identity" => bridge["task_label"] = json!("other"),
+                "outcome" => bridge["outcome"] = json!("completed"),
+                name => fs::write(output.join(name), "unexpected")?,
+            }
+            for file in ["usage.json", "activity.jsonl", "leader-error.json"] {
+                fs::copy(dir.join(file), output.join(file))?;
+            }
+            create(&output.join("bridge.jsonl"), &bridge)?;
+            Ok(())
+        })?;
+        if fault == "none" {
+            assert_eq!(call["result"]["stage"], "bridge_timeout_before_worker");
+            assert_eq!(call["actual"], 18927);
+        } else {
+            assert_eq!(call["actual"], Value::Null);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires local phase3-25 archive"]
+fn interrupted_final_is_billed_only_with_matching_author_and_eof() -> Result<()> {
+    for fault in [
+        "none",
+        "closed",
+        "usage",
+        "repeat",
+        "zero",
+        "missing",
+        "source",
+        "wrong_model",
+        "identity",
+        "exit",
+        "over_limit",
+        "changed_permit",
+        "cache",
+        "unknown_field",
+        "unconfirmed",
+    ] {
+        let call = replay(TIMEOUT, |lab, output| {
+            let mut end = json_file(&output.join("buddy-ended.json"))?;
+            let mut meter = json_file(&output.join("buddy-started.json"))?;
+            let usage =
+                json!({"input_tokens":200,"output_tokens":22,"cache_read_input_tokens":100});
+            meter["usage"] = usage.clone();
+            meter["state"] = json!("final");
+            meter["model"] = end["requested_model"].clone();
+            meter["terminal_source"] = json!("interrupted_result");
+            meter["counts"] = json!({"result":1});
+            meter["observations"] = json!([]);
+            end["usage"] = usage;
+            end["model"] = meter["model"].clone();
+            end["model_source"] = json!("assistant");
+            end["error"] = json!("revoked");
+            fs::write(output.join("cancel"), "")?;
+            match fault {
+                "none" => (),
+                "closed" => end["exit"] = json!(0),
+                "usage" => end["usage"]["input_tokens"] = json!(201),
+                "repeat" => meter["counts"]["result"] = json!(2),
+                "missing" => meter["usage"] = Value::Null,
+                "source" => meter["terminal_source"] = json!("assistant"),
+                "wrong_model" => meter["model"] = json!("other"),
+                "identity" => meter["step_id"] = json!("other"),
+                "exit" => end["exit"] = json!(3),
+                "changed_permit" => meter["permit_ref"] = json!("other"),
+                "unconfirmed" => end["writer_closed"] = json!(false),
+                item => {
+                    let (field, value) = match item {
+                        "zero" => ("output_tokens", json!(0)),
+                        "cache" => ("cache_read_input_tokens", json!(-1)),
+                        "unknown_field" => ("mystery", json!(99)),
+                        _ => ("input_tokens", json!(200000)),
+                    };
+                    meter["usage"][field] = value.clone();
+                    end["usage"][field] = value;
+                }
+            }
+            let replacement = lab.path.join("end.json");
+            create(&replacement, &end)?;
+            fs::rename(replacement, output.join("buddy-ended.json"))?;
+            create(&output.join("buddy-meter.json"), &meter)?;
+            Ok(())
+        })?;
+        if matches!(fault, "none" | "closed") {
+            assert_eq!(call["actual"], 29002, "{fault}");
+            assert_eq!(call["result"]["stage"], "worker_interrupted");
+            assert_eq!(call["result"]["writer_tokens"], 222);
+        } else {
+            assert_eq!(call["actual"], Value::Null, "{fault}");
+        }
+    }
+    Ok(())
+}

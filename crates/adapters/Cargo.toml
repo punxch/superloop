@@ -1,0 +1,17 @@
+[package]
+name = "superloop-adapters"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+superloop-core.workspace = true
+superloop-app.workspace = true
+superloop-contracts.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+tempfile.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+sha2 = "0.10"
+rustix = { version = "1.1", features = ["process","fs"] }

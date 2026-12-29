@@ -1,0 +1,267 @@
+use super::*;
+use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
+use std::io::{Read, Seek, Write};
+use std::os::unix::process::CommandExt;
+use std::process::{Command as Process, Stdio};
+use std::time::{Duration, Instant};
+
+mod failure;
+#[cfg(all(test, target_os = "macos"))]
+mod tests;
+
+pub(super) const PY: &str = "/opt/homebrew/bin/python3.14";
+pub(super) fn git(path: &Path, args: &[&str]) -> Result<()> {
+    let output = Process::new("/usr/bin/git")
+        .current_dir(path)
+        .env_clear()
+        .env("HOME", "/var/empty")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("PATH", "/usr/bin:/bin")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.name=Superloop",
+            "-c",
+            "user.email=trial@localhost",
+        ])
+        .args(args)
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "git {} failed: {}",
+        args[0],
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+pub(super) fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as u64
+}
+
+fn read(mut f: File) -> Result<Vec<u8>> {
+    ensure!(f.metadata()?.len() <= 256 * 1024, "适配器输出超限");
+    f.rewind()?;
+    let mut b = vec![];
+    f.read_to_end(&mut b)?;
+    Ok(b)
+}
+
+pub(super) fn run(
+    path: &Path,
+    script: &Path,
+    action: &str,
+    request: &Value,
+    seconds: u64,
+) -> Result<(u32, i32, Vec<u8>, Vec<u8>)> {
+    let out = tempfile::tempfile_in(path)?;
+    let err = tempfile::tempfile_in(path)?;
+    let mut p = Process::new(PY);
+    p.env_clear()
+        .env("PATH", "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("HOME", "/var/empty")
+        .env("LANG", "en_US.UTF-8");
+    if script.ends_with("codex_actor.py") {
+        p.env("HOME", std::env::var_os("HOME").context("缺少登录目录")?);
+    }
+    let mut child = p
+        .args(["-IB"])
+        .arg(script)
+        .arg(path)
+        .arg(action)
+        .current_dir(path)
+        .stdin(Stdio::piped())
+        .stdout(out.try_clone()?)
+        .stderr(err.try_clone()?)
+        .process_group(0)
+        .spawn()?;
+    let pid = child.id();
+    let pgid = Pid::from_raw(pid as i32).context("无效进程")?;
+    let sent = child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_json::to_vec(request)?);
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if start.elapsed() > Duration::from_secs(seconds) {
+            let _ = kill_process_group(pgid, Signal::TERM);
+            std::thread::sleep(Duration::from_secs(1));
+            if child.try_wait()?.is_none() {
+                let _ = kill_process_group(pgid, Signal::KILL);
+            }
+            child.wait()?;
+            anyhow::bail!("{action} 超时，隔离运行目录并保留未结算项")
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    for _ in 0..60 {
+        if test_kill_process_group(pgid) == Err(rustix::io::Errno::SRCH) {
+            sent?;
+            return Ok((pid, status.code().unwrap_or(-1), read(out)?, read(err)?));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    anyhow::bail!("无法确认 {action} 进程组退出")
+}
+
+impl Lab {
+    pub(super) fn call(&mut self, script: &str, action: &str, request: Value) -> Result<Value> {
+        self.invoke(&self.path.clone(), script, action, request)?
+            .context("调用未返回结果")
+    }
+
+    pub(super) fn invoke(
+        &mut self,
+        dir: &Path,
+        script: &str,
+        action: &str,
+        request: Value,
+    ) -> Result<Option<Value>> {
+        let extension =
+            if self.step.is_some() && matches!(script, "codex_actor" | "delegate" | "verifier") {
+                "extensions/phase3-24d"
+            } else {
+                "extensions/phase3-24c"
+            };
+        let implementation = self.root.join(extension).join(format!("{script}.py"));
+        ensure!(self.tools.contains_key(&implementation), "未登记的适配器");
+        self.check_tools()?;
+        let reserve = match action {
+            "scope" | "author" | "review" | "rereview" => 80000u64,
+            "delegate" => 200000,
+            _ => 0,
+        };
+        let (operation, call) = self.ids();
+        let start = now();
+        let verifying = self.step.is_some() && script == "verifier" && action == "verify";
+        let cancel = self.path.join("vault/cancel");
+        ensure!(
+            (verifying || !cancel.try_exists()?) && !self.state.cancelled && !self.state.frozen
+        );
+        ensure!(
+            reserve == 0 || matches!(self.state.phase, Phase::Running | Phase::Reviewing),
+            "已停用模型"
+        );
+        ensure!(self.db.execute("INSERT INTO calls(operation,call,role,reserved,start) SELECT ?1,?2,?3,?4,?5 WHERE (SELECT coalesce(sum(coalesce(actual,reserved)),0) FROM calls)+?4<=500000",params![operation,call,action,i64::try_from(reserve)?,i64::try_from(start)?])?==1,"额度不足");
+        let delegate = script == "delegate" && action == "delegate";
+        let permit = delegate
+            .then(|| failure::validate_fresh_permit(self).ok())
+            .flatten();
+        eprintln!("{} {script} {action}", call);
+        let (pid, code, stdout, stderr) = run(
+            dir,
+            &implementation,
+            action,
+            &request,
+            if action == "delegate" {
+                385
+            } else if reserve > 0 {
+                210
+            } else if verifying {
+                30 + self.step.as_ref().unwrap().delay()
+            } else {
+                30
+            },
+        )?;
+        let ended = now();
+        let interrupted = action == "interrupt" || (verifying && code == 75 && cancel.is_file());
+        let expected = if interrupted { 75 } else { 0 };
+        let failure = (delegate && code != 0).then(|| {
+            failure::inspect(
+                self,
+                permit,
+                code == 1 && stdout.is_empty() && stderr == b"rack_exit\n",
+            )
+            .unwrap_or_default()
+        });
+        let mut body = if code == 0 || (script == "codex_actor" && !stdout.is_empty()) {
+            serde_json::from_slice::<Value>(&stdout).context("适配器输出非法")?
+        } else {
+            json!({})
+        };
+        let actual = if reserve == 0 {
+            Some(0)
+        } else if code == 0 {
+            let u = &body["usage"];
+            let sum = u["input_tokens"]
+                .as_u64()
+                .context("缺少输入计量")?
+                .checked_add(u["output_tokens"].as_u64().context("缺少输出计量")?)
+                .context("用量溢出")?;
+            ensure!(sum > 0);
+            if action == "delegate" {
+                let worker = &body["writer"]["usage"];
+                let worker_count = worker["input_tokens"]
+                    .as_u64()
+                    .context("作者输入计量")?
+                    .checked_add(worker["output_tokens"].as_u64().context("作者输出计量")?)
+                    .context("作者计量溢出")?;
+                ensure!(worker_count > 0);
+                Some(sum.checked_add(worker_count).context("用量溢出")?)
+            } else {
+                Some(sum)
+            }
+        } else if let Some(failure) = &failure {
+            body = json!(failure);
+            failure.actual()
+        } else {
+            None
+        };
+        self.db.execute(
+            "UPDATE calls SET actual=?1,exit=?2,end=?3 WHERE call=?4 AND exit IS NULL",
+            params![
+                actual.map(i64::try_from).transpose()?,
+                code,
+                i64::try_from(ended)?,
+                call
+            ],
+        )?;
+        let mut evidence = body.clone();
+        if let Some(content) = evidence.as_object_mut().and_then(|v| v.remove("content")) {
+            evidence["content_ref"] =
+                json!(digest(content.as_str().context("生成内容无效")?.as_bytes()));
+        }
+        let observation = json!({"operation_id":operation,"call_id":call,"adapter":script,"action":action,"reserved":reserve,"actual":actual,"started_us":start,"ended_us":ended,"pgid":pid,"group_closed":true,"exit":code,"stderr_ref":digest(&stderr),"result":evidence});
+        self.observe(observation)?;
+        self.calls += 1;
+        if failure.is_some() {
+            anyhow::bail!("delegate 退出 {code} 阶段 {}", body["stage"]);
+        }
+        ensure!(
+            code == expected,
+            "{action} 退出 {code} {:?} {}",
+            body.get("error"),
+            String::from_utf8_lossy(&stderr)
+                .chars()
+                .take(450)
+                .collect::<String>()
+        );
+        ensure!(code == 0 || stdout.is_empty());
+        ensure!(
+            actual.is_some_and(|v| v <= reserve),
+            "超出单次预留，停止新操作"
+        );
+        self.check_tools()?;
+        if reserve > 0 {
+            ensure!(
+                body["role"] == action && body["files"] == json!(["units.py"]) && body["exit"] == 0
+            );
+            let thread = body["thread"].as_str().context("缺少独立会话编号")?;
+            ensure!(
+                !thread.is_empty() && self.threads.insert(thread.into()),
+                "会话重用"
+            );
+            body["host_call"] = json!(call);
+        }
+        Ok((!interrupted).then_some(body))
+    }
+}

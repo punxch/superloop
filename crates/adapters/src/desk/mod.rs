@@ -1,0 +1,472 @@
+mod pilot;
+mod store;
+use anyhow::{Context, Result, ensure};
+pub(crate) use pilot::{pilot_card, serve_pilot};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{self, File},
+    io::{Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+pub(crate) use store::Store;
+use superloop_app::desk::{Book, Proof, Ready};
+use superloop_contracts::desk::{Request, identifier};
+use superloop_core::{Phase, Verdict};
+const RUNS: &str = "var/phase3-24c";
+const DESK: &str = "desk/phase324d";
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as i64
+}
+fn hash(p: impl AsRef<Path>) -> Result<String> {
+    let p = p.as_ref();
+    ensure!(p.symlink_metadata()?.is_file() && p.metadata()?.nlink() == 1);
+    Ok(format!("{:x}", Sha256::digest(fs::read(p)?)))
+}
+#[cfg(test)]
+fn intact_in(p: &Proof, runs: &Path) -> bool {
+    intact_for(p, runs, false)
+}
+fn intact_for(p: &Proof, runs: &Path, project: bool) -> bool {
+    let root = runs.join(&p.run);
+    [
+        (
+            if project {
+                "sealed/tree.json"
+            } else {
+                "sealed/units.py"
+            },
+            &p.candidate,
+        ),
+        ("diff.patch", &p.diff),
+        ("vault/contract.json", &p.contract),
+        ("evidence.json", &p.evidence),
+    ]
+    .iter()
+    .all(|(file, sha)| hash(root.join(file)).as_ref().ok() == Some(*sha))
+}
+pub(crate) fn ready(book: &Book) -> Ready {
+    let a = [
+        "/usr/bin/git",
+        "/opt/homebrew/bin/codex",
+        "/opt/homebrew/bin/python3.14",
+        "/usr/bin/sandbox-exec",
+        "extensions/phase3-24d/codex_actor.py",
+        "extensions/phase3-24d/verifier.py",
+        "extensions/phase3-24c/grant.py",
+    ]
+    .iter()
+    .all(|f| Path::new(f).is_file());
+    let b = a
+        && [
+            "/opt/homebrew/bin/node",
+            "/opt/homebrew/bin/codebuddy",
+            "extensions/phase3-24d/delegate.py",
+            "extensions/phase3-24c/buddy.py",
+            "releases/0.3.4/vendor/bridge/mcp-server/dist/src/server.js",
+            "releases/0.3.4/vendor/rack/bin/agent-rack.js",
+        ]
+        .iter()
+        .all(|f| Path::new(f).is_file());
+    Ready {
+        a,
+        b,
+        corrupt: book
+            .jobs
+            .iter()
+            .filter(|(_, j)| {
+                !j.proofs
+                    .iter()
+                    .chain(&j.inherited)
+                    .all(|p| intact_for(p, Path::new(RUNS), j.order.text.starts_with("project/")))
+            })
+            .map(|(id, _)| id.clone())
+            .collect(),
+    }
+}
+fn publish(store: &Store, dir: &Path, open: bool) -> Result<()> {
+    let card = store.view(open)?;
+    let archive = dir.join("cards").join(format!("{:04}.md", store.book.seq));
+    File::create_new(archive)?.write_all(card.as_bytes())?;
+    let mut t = tempfile::NamedTempFile::new_in(DESK)?;
+    t.write_all(card.as_bytes())?;
+    t.as_file().sync_all()?;
+    t.persist(Path::new(DESK).join("QUEUE.md"))?;
+    Ok(())
+}
+fn valid_file(p: &Path) -> Result<Vec<u8>> {
+    let mut f = File::options()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(p)?;
+    let info = f.metadata()?;
+    ensure!(info.is_file() && info.nlink() == 1 && info.len() <= 16384 && info.len() > 0);
+    let mut bytes = vec![];
+    Read::by_ref(&mut f).take(16385).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 == info.len());
+    Ok(bytes)
+}
+#[derive(Default)]
+struct Inbox {
+    seen: HashSet<String>,
+    pending: HashMap<String, (Instant, Vec<u8>)>,
+    pilot: Option<pilot::Pilot>,
+}
+impl Inbox {
+    fn ready(&self, book: &Book) -> Ready {
+        let mut tools = ready(book);
+        if self.pilot.is_some() {
+            tools.b &= crate::pilot::buddy_ready();
+        }
+        tools
+    }
+
+    fn scan(
+        &mut self,
+        store: &mut Store,
+        path: &Path,
+        dir: &Path,
+        publish_card: impl Fn(&Store) -> Result<()>,
+    ) -> Result<()> {
+        let mut files = fs::read_dir(path)?.collect::<std::io::Result<Vec<_>>>()?;
+        files.sort_by_key(|f| {
+            (
+                f.metadata().ok().and_then(|m| m.modified().ok()),
+                f.file_name(),
+            )
+        });
+        for f in files {
+            let Some(file) = f.file_name().to_str().map(String::from) else {
+                continue;
+            };
+            if self.seen.contains(&file) || !file.strip_suffix(".txt").is_some_and(identifier) {
+                continue;
+            }
+            if !f.file_type()?.is_file() {
+                continue;
+            }
+            let Ok(raw) = valid_file(&f.path()) else {
+                continue;
+            };
+            let previous = self
+                .pending
+                .entry(file.clone())
+                .or_insert_with(|| (Instant::now(), raw.clone()));
+            if previous.1 != raw {
+                *previous = (Instant::now(), raw);
+                continue;
+            }
+            if previous.0.elapsed() < Duration::from_millis(320) {
+                continue;
+            }
+            if let Some(pilot) = &self.pilot
+                && !pilot.accepting(dir, &store.window)?
+            {
+                break;
+            }
+            let delivery = serde_json::from_slice::<Request>(&raw);
+            let request = match delivery {
+                Ok(r) if r.valid(&store.window) && (self.pilot.is_none() || pilot::allowed(&r)) => {
+                    r
+                }
+                Err(ref e) if e.is_eof() && previous.0.elapsed() < Duration::from_secs(5) => {
+                    continue;
+                }
+                _ => {
+                    store.commit("reject", json!({"file": file}), store.book.clone())?;
+                    self.pending.remove(&file);
+                    self.seen.insert(file);
+                    publish_card(store)?;
+                    continue;
+                }
+            };
+            let id = request.request_id.clone();
+            let reply = store.accept(&file, request, &self.ready(&store.book))?;
+            self.seen.insert(file.clone());
+            self.pending.remove(&file);
+            let archive = dir.join("requests").join(&file);
+            if self.pilot.is_some() {
+                pilot::archive(&archive, &raw)?;
+            } else {
+                File::create_new(archive)?.write_all(&raw)?;
+            }
+            eprintln!("{} {id} {}", store.book.seq, reply.result);
+            publish_card(store)?;
+        }
+        Ok(())
+    }
+}
+fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
+    v[k].as_str().with_context(|| format!("缺少 {k}"))
+}
+pub(crate) fn finish_in(book: &mut Book, v: &Value, runs: &Path) -> Result<()> {
+    let f = book.active.as_ref().context("没有运行步骤")?;
+    let run = field(v, "run")?;
+    ensure!(run == f.run);
+    let root = runs.join(run);
+    let tokens = v["tokens"].as_u64().context("未知计量")?;
+    let status = field(v, "status")?;
+    if book.jobs[&f.job].state.cancelled {
+        ensure!(matches!(status, "pass" | "cancelled" | "retry"));
+        return book.recovered(run, true, tokens);
+    }
+    ensure!(matches!(status, "pass" | "retry"));
+    let proof = Proof {
+        run: run.into(),
+        contract: field(v, "contract")?.into(),
+        candidate: field(v, "candidate")?.into(),
+        diff: field(v, "diff")?.into(),
+        evidence: hash(root.join("evidence.json"))?,
+    };
+    ensure!(
+        intact_for(
+            &proof,
+            runs,
+            book.jobs[&f.job].order.text.starts_with("project/")
+        ),
+        "封存摘要不一致"
+    );
+    let checks = v["checks"]
+        .as_array()
+        .context("缺少必检")?
+        .iter()
+        .map(|c| {
+            Ok((
+                field(c, "id")?.to_owned(),
+                match field(c, "status")? {
+                    "PASS" => Verdict::Pass,
+                    "FAIL" => Verdict::Fail,
+                    _ => anyhow::bail!("检查未完成"),
+                },
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    book.finish(proof, checks, tokens, status == "retry")
+}
+type Worker = thread::JoinHandle<Result<Value>>;
+fn drive(store: &mut Store, dir: &Path, mut inbox: Inbox) -> Result<()> {
+    let pilot = inbox.pilot;
+    let volume;
+    let (inbox_path, mut roots) = if pilot.is_some() {
+        (dir.join("inbox"), vec![dir, Path::new(RUNS)])
+    } else {
+        volume = crate::pilot::volume_root()?;
+        let path = Path::new(DESK).join(&store.window);
+        fs::create_dir(&path)?;
+        (
+            path,
+            vec![
+                volume.as_path(),
+                Path::new("."),
+                Path::new(DESK),
+                dir,
+                Path::new(RUNS),
+            ],
+        )
+    };
+    roots.push(&inbox_path);
+    let watch = roots
+        .into_iter()
+        .map(|p| -> Result<_> {
+            let m = p.symlink_metadata()?;
+            ensure!(m.is_dir() && m.dev() == dir.metadata()?.dev());
+            Ok((p.to_owned(), m.dev(), m.ino()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if pilot.is_none() {
+        ensure!(watch[0].1 != Path::new("/Volumes").metadata()?.dev());
+    }
+    let publish_card = |s: &Store, open| match pilot {
+        Some(_) => pilot::publish(s, dir, open),
+        None => publish(s, dir, open),
+    };
+    let (send, recv) = mpsc::channel::<Value>();
+    let mut worker: Option<Worker> = None;
+    let start = Instant::now();
+    let parent = rustix::process::getppid();
+    if pilot.is_some() {
+        crate::pilot::check_runtime(dir, &store.window)?;
+    }
+    let mut failure = None;
+    let mut closing = pilot.is_some() && dir.join("STOP").try_exists()?;
+    publish_card(store, !closing)?;
+    eprintln!(
+        "OPEN {} pid={} {}",
+        store.window,
+        std::process::id(),
+        dir.display()
+    );
+    loop {
+        for (p, dev, ino) in &watch {
+            let m = p.symlink_metadata()?;
+            ensure!(
+                m.is_dir() && m.dev() == *dev && m.ino() == *ino,
+                "运行区身份改变"
+            );
+        }
+        if pilot.is_some() {
+            if failure.is_none() && parent != rustix::process::getppid() {
+                failure = Some(anyhow::anyhow!("守护进程已退出"));
+            }
+            if !closing && (failure.is_some() || dir.join("STOP").try_exists()?) {
+                closing = true;
+                publish_card(store, false)?;
+            }
+        } else {
+            closing = dir.join("STOP").exists() || start.elapsed() > Duration::from_secs(2700);
+        }
+        if !closing
+            && !store.book.frozen
+            && let Err(error) = inbox.scan(store, &inbox_path, dir, |s| publish_card(s, true))
+        {
+            if pilot.is_none() || worker.is_none() {
+                return Err(error);
+            }
+            failure = Some(error);
+            closing = true;
+            publish_card(store, false)?;
+        }
+        if let Some(f) = &store.book.active
+            && store.book.jobs[&f.job].state.cancelled
+        {
+            let vault = Path::new(RUNS).join(&f.run).join("vault");
+            if vault.is_dir() && !vault.join("cancel").exists() {
+                File::create_new(vault.join("cancel"))?.sync_all()?;
+            }
+        }
+        let done = worker.as_ref().is_some_and(|h| h.is_finished());
+        for event in recv.try_iter() {
+            let mut next = store.book.clone();
+            let phase = serde_json::from_value(event["phase"].clone())?;
+            let refs = if phase == Phase::Verifying {
+                Some((field(&event, "contract")?, field(&event, "candidate")?))
+            } else {
+                None
+            };
+            next.progress(field(&event, "run")?, phase, refs)?;
+            if pilot.is_some() && phase == Phase::Verifying {
+                let f = next.active.as_ref().context("缺少执行步骤")?;
+                let job = next.jobs.get_mut(&f.job).context("任务不存在")?;
+                if !job.state.cancelled
+                    && let Some(alias) = job.order.text.strip_prefix("project/")
+                {
+                    job.state.required_checks = crate::projects::pilot::spec(alias, f.mode)?.1;
+                }
+            }
+            eprintln!("{} {:?}", field(&event, "run")?, phase);
+            store.commit("progress", event, next)?;
+            publish_card(store, !closing)?;
+        }
+        if done {
+            let mut next = store.book.clone();
+            let result = worker
+                .take()
+                .unwrap()
+                .join()
+                .map_err(|_| anyhow::anyhow!("执行线程异常"))
+                .and_then(|r| r)
+                .and_then(|v| {
+                    finish_in(&mut next, &v, Path::new(RUNS))?;
+                    Ok(v)
+                });
+            let detail = match result {
+                Ok(v) => v,
+                Err(error) => {
+                    next = store.book.clone();
+                    next.isolate("执行异常，隔离待复核");
+                    json!({"status":"error","reason":error.to_string()})
+                }
+            };
+            next.parents(&inbox.ready(&next));
+            eprintln!("finish {detail}");
+            store.commit("finish", detail, next)?;
+            publish_card(store, !closing)?;
+        }
+        if worker.is_none() {
+            if closing || store.book.frozen {
+                break;
+            }
+            if !store.book.ready.is_empty() {
+                let mut next = store.book.clone();
+                let tools = inbox.ready(&store.book);
+                if let Some(pilot) = pilot
+                    && !pilot.accepting(dir, &store.window)?
+                {
+                    break;
+                }
+                let flight = next.claim(&store.window, &tools);
+                next.parents(&tools);
+                store.commit("claim", serde_json::to_value(&flight)?, next)?;
+                publish_card(store, true)?;
+                if let Some(f) = flight {
+                    let spec = json!({"job":f.job,"step":f.step,"attempt":f.attempt,"mode":f.mode,"run":f.run,"limit":f.spec.limit,"delay":f.spec.delay,"challenge":f.spec.challenge,"text":store.book.jobs[&f.job].order.text});
+                    let tx = send.clone();
+                    eprintln!("start {}", f.run);
+                    worker = Some(thread::spawn(move || {
+                        if pilot.is_some()
+                            && let Some(alias) = spec["text"]
+                                .as_str()
+                                .and_then(|s| s.strip_prefix("project/"))
+                        {
+                            crate::projects::pilot::execute(alias, &f.run, f.mode, tx)
+                        } else {
+                            crate::trial::run_step(spec, tx)
+                        }
+                    }));
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+    failure.map_or(Ok(()), Err)
+}
+
+pub fn serve() -> Result<()> {
+    let base = PathBuf::from("var/phase3-24d");
+    for p in [&base, Path::new(RUNS), Path::new(DESK)] {
+        fs::create_dir_all(p)?;
+        ensure!(p.canonicalize()? == std::env::current_dir()?.join(p));
+    }
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(Path::new(RUNS).join("slot"))?;
+    lock.try_lock().context("单执行位已占用")?;
+    let dir = tempfile::Builder::new()
+        .prefix("D")
+        .rand_bytes(10)
+        .tempdir_in(base)?
+        .keep();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    for name in ["cards", "requests"] {
+        fs::create_dir(dir.join(name))?;
+    }
+    let mut store = Store::open(
+        &dir.join("queue.sqlite3"),
+        dir.file_name().unwrap().to_str().unwrap().into(),
+    )?;
+    let outcome = drive(&mut store, &dir, Inbox::default());
+    store.commit(
+        "close",
+        json!({"clean":outcome.is_ok()}),
+        store.book.clone(),
+    )?;
+    publish(&store, &dir, false)?;
+    outcome?;
+    ensure!(!store.book.frozen, "执行位已隔离");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,519 @@
+use super::*;
+use store::Store;
+use superloop_app::desk::Reply;
+use superloop_core::Mode;
+
+struct Lab {
+    s: Store,
+    tools: Ready,
+    _dir: tempfile::TempDir,
+}
+
+fn new() -> Lab {
+    let dir = tempfile::tempdir().unwrap();
+    Lab {
+        s: Store::open(&dir.path().join("queue.sqlite3"), "window".into()).unwrap(),
+        tools: Ready {
+            a: true,
+            b: true,
+            corrupt: vec![],
+        },
+        _dir: dir,
+    }
+}
+fn order(name: &str) -> Value {
+    json!({"name":name,"text":"逐项限幅再求和","mode":"A","steps":[{"limit":13}]})
+}
+fn submit(name: &str) -> Value {
+    json!({"type":"submit","order":order(name)})
+}
+fn ctrl(key: &str, v: u64, action: &str) -> Value {
+    let mut o = json!({"type":"control","action":action,"expected_control_version":v});
+    o[if key.starts_with('J') {
+        "job_id"
+    } else {
+        "name"
+    }] = json!(key);
+    if action.contains("switch") {
+        o["next"] = json!("B")
+    }
+    o
+}
+fn check(id: &str, pass: bool) {
+    assert!(pass, "{id}");
+    println!("queue-case {id} pass");
+}
+
+impl Lab {
+    fn cmd(&mut self, id: &str, op: Value) -> Reply {
+        let seq = self.s.book.seq + 1;
+        let r=serde_json::from_value(json!({"protocol_version":1,"window":"window","request_id":id,"session":format!("channel{}",seq%2),"op":op})).unwrap();
+        self.s
+            .accept(&format!("x{seq}.txt"), r, &self.tools)
+            .unwrap()
+    }
+    fn job(&self) -> &superloop_core::State {
+        &self.s.book.jobs["J001"].state
+    }
+    fn claim(&mut self) -> String {
+        let mut b = self.s.book.clone();
+        let f = b.claim("window", &self.tools).unwrap();
+        self.s.commit("claim", json!(f), b).unwrap();
+        f.run
+    }
+    fn verify(&mut self) {
+        let mut b = self.s.book.clone();
+        let id = b.active.as_ref().unwrap().run.clone();
+        b.progress(&id, Phase::Reviewing, None).unwrap();
+        b.progress(&id, Phase::Verifying, Some(("contract", "candidate")))
+            .unwrap();
+        self.s.commit("progress", json!(id), b).unwrap();
+    }
+    fn done(&mut self, retry: bool) {
+        let mut b = self.s.book.clone();
+        let f = b.active.clone().unwrap();
+        let proof = Proof {
+            candidate: "candidate".into(),
+            contract: "contract".into(),
+            diff: "difference".into(),
+            run: f.run.clone(),
+            evidence: "evidence".into(),
+        };
+        let checks = ["public", "private", "repeat", "unchanged"]
+            .into_iter()
+            .map(|k| {
+                (
+                    k.into(),
+                    if retry && k == "private" {
+                        Verdict::Fail
+                    } else {
+                        Verdict::Pass
+                    },
+                )
+            })
+            .collect();
+        b.finish(proof, checks, 12, retry).unwrap();
+        b.parents(&self.tools);
+        self.s.commit("finish", json!(f), b).unwrap();
+    }
+    fn first(&mut self) {
+        let mut o = submit("甲");
+        o["order"]["steps"] = json!([{"limit":9,"challenge":true},{"limit":7}]);
+        self.cmd("a", o);
+        self.claim();
+    }
+}
+
+#[test]
+fn q01() {
+    let mut l = new();
+    let a = l.cmd("r", submit("甲"));
+    check("Q01.submit", a.jobs == ["J001"]);
+    let b = l.cmd("r", submit("甲"));
+    check("Q01.resend", a == b && l.s.book.jobs.len() == 1);
+    l.claim();
+    let p = ctrl("J001", 2, "pause");
+    let first = l.cmd("p", p.clone());
+    check("Q01.pause", l.job().pause && l.job().control == 3);
+    check(
+        "Q01.repeat",
+        l.cmd("p", p.clone()) == first && l.job().control == 3,
+    );
+    check(
+        "Q01.stale",
+        l.cmd("p2", p).result == "控制版本冲突" && l.job().control == 3,
+    );
+    let mut x = submit("甲");
+    x["order"]["mode"] = json!("B");
+    check(
+        "Q01.conflict",
+        l.cmd("r", x).result == "请求冲突" && l.cmd("r", submit("甲")) == a,
+    );
+}
+
+#[test]
+fn q02() {
+    let mut l = new();
+    let mut bad = order("乙");
+    bad["steps"][0]["limit"] = json!(0);
+    check(
+        "Q02.invalid",
+        l.cmd("bad", json!({"type":"batch","items":[order("甲"),bad]}))
+            .result
+            == "整批拒绝"
+            && l.s.book.jobs.is_empty(),
+    );
+    let batch = l.cmd(
+        "ok",
+        json!({"type":"batch","items":[order("甲"),order("乙")]}),
+    );
+    check(
+        "Q02.batch",
+        batch.jobs == ["J001", "J002"] && l.s.book.ready.len() == 2,
+    );
+    check(
+        "Q02.named",
+        l.cmd("p", ctrl("甲", 1, "pause")).result == "已暂停" && l.s.book.ready.len() == 1,
+    );
+    check(
+        "Q02.race",
+        l.cmd("s", ctrl("J001", 1, "switch")).result == "控制版本冲突"
+            && l.job().control == 2
+            && l.s.book.jobs["J002"].state.control == 1,
+    );
+    l.cmd("more", submit("甲"));
+    check(
+        "Q02.ambiguous",
+        l.cmd("same", ctrl("甲", 2, "cancel")).result == "待澄清" && !l.job().cancelled,
+    );
+}
+
+#[test]
+fn q03() {
+    let mut l = new();
+    l.first();
+    l.cmd("pause", ctrl("J001", 2, "pause_and_switch"));
+    check(
+        "Q03.wait",
+        l.job().pause && l.job().next == Some(Mode::B) && l.job().mode == Some(Mode::A),
+    );
+    l.cmd("b", submit("乙"));
+    l.verify();
+    l.done(true);
+    l.claim();
+    check(
+        "Q03.retry",
+        l.job().attempt == 2
+            && l.job().mode == Some(Mode::A)
+            && l.job().pause
+            && l.job().next == Some(Mode::B),
+    );
+    l.verify();
+    l.done(false);
+    check(
+        "Q03.pass",
+        l.job().phase == Phase::Paused && l.job().accepted == 1 && l.s.book.active.is_none(),
+    );
+    let mut c = ctrl("J001", l.job().control, "switch");
+    c["next"] = json!("A");
+    l.cmd("edit", c);
+    check(
+        "Q03.edit",
+        l.job().next == Some(Mode::A) && l.job().phase == Phase::Paused,
+    );
+    let mut corrupt = l.s.book.clone();
+    let o = serde_json::from_value(ctrl("J001", l.job().control, "resume")).unwrap();
+    let mut r = ready(&Book::default());
+    r.corrupt.push("J001".into());
+    corrupt.receive(&o, &r);
+    check(
+        "Q03.corrupt",
+        corrupt.jobs["J001"].state.phase == Phase::Blocked
+            && !corrupt.ready.iter().any(|s| s == "J001"),
+    );
+    l.cmd("resume", ctrl("J001", l.job().control, "resume"));
+    check(
+        "Q03.resume",
+        l.s.book.ready == ["J002", "J001"] && l.job().accepted == 1,
+    );
+}
+
+fn child() -> Value {
+    json!({"type":"append","parent":"J001","project":"units","order":order("子")})
+}
+#[test]
+fn q04() {
+    let mut l = new();
+    l.cmd("a", submit("甲"));
+    l.claim();
+    let mut foreign = child();
+    foreign["project"] = json!("other");
+    check(
+        "Q04.foreign",
+        l.cmd("bad", foreign).result == "关联被拒" && l.s.book.jobs.len() == 1,
+    );
+    l.cmd("wait", child());
+    let waiting = &l.s.book.jobs["J002"];
+    check(
+        "Q04.wait",
+        waiting.state.phase == Phase::Waiting && waiting.inherited.is_empty(),
+    );
+    for (id, status) in [
+        ("Q04.cancelled", Phase::Cancelled),
+        ("Q04.stopped", Phase::Stopped),
+    ] {
+        let mut b = l.s.book.clone();
+        b.jobs.get_mut("J001").unwrap().state.phase = status;
+        b.parents(&l.tools);
+        let child = &b.jobs["J002"];
+        check(
+            id,
+            child.inherited.is_empty()
+                && child.state.phase == Phase::Blocked
+                && child.note.contains(if status == Phase::Cancelled {
+                    "取消"
+                } else {
+                    "停止"
+                }),
+        );
+    }
+    l.verify();
+    l.done(false);
+    let parent = &l.s.book.jobs["J001"];
+    let child = &l.s.book.jobs["J002"];
+    check(
+        "Q04.accepted",
+        parent.receipt.is_some()
+            && child.state.phase == Phase::Queued
+            && child.inherited == parent.proofs
+            && child.inherited.len() == 1,
+    );
+    let amend = json!({"type":"change","parent":"J001","project":"units","order":order("子改"),"replace":["limit"]});
+    let mut bad = amend.clone();
+    bad["replace"] = json!(["path"]);
+    assert_eq!(l.cmd("unapproved", bad).result, "关联被拒");
+    l.cmd("new", amend);
+    check(
+        "Q04.change",
+        l.s.book.jobs["J003"].replace == ["limit"] && l.s.book.jobs["J003"].inherited.len() == 1,
+    );
+}
+
+#[test]
+fn q05() {
+    let mut l = new();
+    l.cmd("a", submit("甲"));
+    let run = l.claim();
+    l.verify();
+    let count = l.s.db.total_changes();
+    check(
+        "Q05.query",
+        l.s.view(true).unwrap().contains("验收中") && l.s.db.total_changes() == count,
+    );
+    check(
+        "Q05.append",
+        l.cmd("b", submit("乙")).jobs == ["J002"] && l.job().phase == Phase::Verifying,
+    );
+    let result = l.cmd("c", ctrl("J001", l.job().control, "cancel"));
+    check(
+        "Q05.accepted",
+        result.result == "取消中"
+            && l.job().phase == Phase::Cancelling
+            && l.s.book.active.is_some(),
+    );
+    let mut unknown = l.s.book.clone();
+    unknown.recovered(&run, false, 4).unwrap();
+    check(
+        "Q05.unknown_write",
+        unknown.frozen
+            && unknown.jobs["J001"].state.cancelled
+            && unknown.jobs["J001"].state.phase == Phase::Blocked,
+    );
+    let mut b = l.s.book.clone();
+    b.recovered(&run, true, 4).unwrap();
+    l.s.commit("finish", json!({}), b).unwrap();
+    check(
+        "Q05.cancel_first",
+        l.job().phase == Phase::Cancelled
+            && l.job().accepted == 0
+            && l.s.book.jobs["J001"].receipt.is_none()
+            && l.s.book.active.is_none(),
+    );
+    let mut l = new();
+    l.cmd("a", submit("甲"));
+    l.claim();
+    l.verify();
+    l.done(false);
+    let result = l.cmd("late", ctrl("J001", 1, "cancel"));
+    check(
+        "Q05.success_first",
+        result.receipt.is_some() && result.result.contains("过期") && l.job().success,
+    );
+    let mut l = new();
+    l.first();
+    l.verify();
+    l.done(false);
+    l.cmd("c", ctrl("J001", l.job().control, "cancel"));
+    check(
+        "Q05.step_first",
+        l.job().phase == Phase::Cancelled
+            && l.job().accepted == 1
+            && l.s.book.jobs["J001"].receipt.is_none(),
+    );
+}
+
+fn archive() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../archive/phase3-24d")
+}
+
+#[test]
+#[ignore = "requires local phase3-24d archive"]
+fn malformed_desktop_batches_have_a_visible_rejection_without_request_identity() -> Result<()> {
+    let mut l = new();
+    let mut inbox = Inbox::default();
+    let dir = l._dir.path();
+    let path = archive().join("malformed");
+    inbox.scan(&mut l.s, &path, dir, |_| panic!("unstable"))?;
+    assert_eq!(inbox.pending.len(), 2);
+    for (t, _) in inbox.pending.values_mut() {
+        *t -= Duration::from_secs(1);
+    }
+    for _ in 0..2 {
+        inbox.scan(&mut l.s, &path, dir, |s| {
+            fs::write(dir.join("QUEUE.md"), s.view(true)?)?;
+            Ok(())
+        })?;
+    }
+    let card = fs::read_to_string(dir.join("QUEUE.md"))?;
+    for file in ["batch.txt", "invalid.txt"] {
+        assert!(card.contains(&format!("{file} 文件拒绝")));
+    }
+    assert_eq!(l.s.book.seq, 2);
+    assert!(l.s.book.jobs.is_empty() && !card.contains("同名"));
+    assert_eq!(
+        l.s.db
+            .query_row("SELECT count(*) FROM requests", [], |r| r.get::<_, i64>(0))?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn frozen_fields_survive_revision_and_stopped_parents_block_children() {
+    let mut l = new();
+    l.cmd("a", submit("甲"));
+    let change = json!({"type":"change","parent":"J001","project":"units","order":order("子"),"replace":["limit"]});
+    for key in ["challenge", "delay"] {
+        let mut bad = change.clone();
+        bad["order"]["steps"][0][key] = if key == "challenge" {
+            json!(true)
+        } else {
+            json!(1)
+        };
+        assert_eq!(l.cmd(key, bad).result, "关联被拒");
+    }
+    let mut bad = change;
+    bad["order"]["mode"] = json!("B");
+    assert_eq!(l.cmd("mode", bad).result, "关联被拒");
+    l.cmd("c", child());
+    let mut next = l.s.book.clone();
+    next.launches = 10;
+    assert!(next.claim("window", &l.tools).is_none());
+    next.parents(&l.tools);
+    l.s.commit("claim", Value::Null, next).unwrap();
+    assert_eq!(l.job().phase, Phase::Stopped);
+    let j = &l.s.book.jobs["J002"];
+    assert_eq!(j.state.phase, Phase::Blocked);
+    assert!(j.inherited.is_empty() && j.note.contains("停止"));
+}
+
+#[test]
+#[ignore = "requires local phase3-24d archive"]
+fn replay_shared_window_in_fresh_store() -> Result<()> {
+    let source = archive();
+    let export: Value = serde_json::from_slice(&fs::read(source.join("queue.json"))?)?;
+    let window = field(&export["window"][0], "code")?;
+    let mut lab = new();
+    let store = &mut lab.s;
+    store.window = window.into();
+    for event in export["events"].as_array().unwrap() {
+        let kind = field(event, "kind")?;
+        let d = &event["detail"];
+        let mut next = store.book.clone();
+        match kind {
+            "request" => {
+                let name = field(d, "file")?;
+                let req = serde_json::from_slice(&fs::read(source.join("requests").join(name))?)?;
+                let reply = store.accept(name, req, &lab.tools)?;
+                assert_eq!(json!(reply), d["reply"]);
+            }
+            "claim" => {
+                let flight = next.claim(window, &lab.tools);
+                assert_eq!(json!(flight), *d);
+                next.parents(&lab.tools);
+                store.commit(kind, d.clone(), next)?;
+            }
+            "progress" => {
+                let phase = serde_json::from_value(d["phase"].clone())?;
+                let refs = if phase == Phase::Verifying {
+                    Some((field(d, "contract")?, field(d, "candidate")?))
+                } else {
+                    None
+                };
+                next.progress(field(d, "run")?, phase, refs)?;
+                store.commit(kind, d.clone(), next)?;
+            }
+            "finish" => {
+                finish_in(&mut next, d, &source.join("runs"))?;
+                next.parents(&lab.tools);
+                store.commit(kind, d.clone(), next)?;
+            }
+            "close" => store.commit(kind, d.clone(), next)?,
+            _ => panic!("unknown event {kind}"),
+        }
+        assert_eq!(
+            json!(store.book),
+            event["snapshot"],
+            "event {}",
+            event["seq"]
+        );
+        let card = store.view(kind != "close")?;
+        let old = fs::read_to_string(source.join(format!("cards/{:04}.md", store.book.seq)))?;
+        let comparable = card
+            .lines()
+            .filter(|line| !line.starts_with("本步指定作者 "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(comparable, old.trim_end());
+        if let Some(f) = &store.book.active {
+            assert!(card.contains(match f.mode {
+                Mode::A => "本步指定作者 Codex",
+                Mode::B => "本步指定作者 CodeBuddy",
+            }));
+        }
+    }
+    assert_eq!(store.book.launches, 5);
+    println!("{} committed events replayed", store.book.seq);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires local phase3-24d archive"]
+fn checkpoint_forks_do_not_affect_the_live_archive() -> Result<()> {
+    let source = archive();
+    let data: Value = serde_json::from_slice(&fs::read(source.join("queue.json"))?)?;
+    let snapshot = |n: usize| {
+        serde_json::from_value::<Book>(data["events"][n - 1]["snapshot"].clone()).unwrap()
+    };
+    let mut l = new();
+    let mut paused = snapshot(16);
+    let proof = &mut paused.jobs.get_mut("J001").unwrap().proofs[0];
+    assert!(intact_in(proof, &source.join("runs")));
+    proof.diff.push('0');
+    assert!(!intact_in(proof, &source.join("runs")));
+    let corrupt = ready(&paused);
+    assert!(corrupt.corrupt.iter().any(|id| id == "J001"));
+    let resume = serde_json::from_value(ctrl("J001", 6, "resume"))?;
+    paused.receive(&resume, &corrupt);
+    assert_eq!(paused.jobs["J001"].state.phase, Phase::Blocked);
+    assert_eq!(paused.ready, ["J002", "J003"]);
+    let mut no_bridge = snapshot(16);
+    l.tools.b = false;
+    no_bridge.receive(&resume, &l.tools);
+    assert_eq!(no_bridge.jobs["J001"].state.phase, Phase::Paused);
+    assert_eq!(no_bridge.ready, ["J002", "J003"]);
+    let mut step_first = snapshot(16);
+    let cancel = serde_json::from_value(ctrl("J001", 6, "cancel"))?;
+    step_first.receive(&cancel, &l.tools);
+    let job = &step_first.jobs["J001"];
+    assert_eq!(job.state.phase, Phase::Cancelled);
+    assert!(job.receipt.is_none());
+    assert_eq!(job.proofs, snapshot(16).jobs["J001"].proofs);
+    let mut unknown = snapshot(41);
+    let run = unknown.active.as_ref().unwrap().run.clone();
+    unknown.recovered(&run, false, 0)?;
+    assert!(unknown.frozen && unknown.claim("window", &l.tools).is_none());
+    assert_eq!(unknown.jobs["J003"].state.phase, Phase::Blocked);
+    assert!(unknown.jobs["J003"].receipt.is_none());
+    Ok(())
+}

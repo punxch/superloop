@@ -1,0 +1,8 @@
+diff --git a/units.py b/units.py
+index 40dc974..543db88 100644
+--- a/units.py
++++ b/units.py
+@@ -1,2 +1,2 @@
+ def packed_units(items):
+-    return sum(items)
++    return sum(min(max(item, 0), 6) for item in items)

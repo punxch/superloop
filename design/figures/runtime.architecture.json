@@ -1,0 +1,320 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Superloop  ·  运行时架构  /  3.24–3.27 目标设计",
+    "locale": "zh-CN",
+    "output": ".archify/architecture-runtime-20261229-133011/runtime.html",
+    "quality_profile": "showcase",
+    "legend": {
+      "entries": {
+        "frontend": {
+          "label": "派单与查询"
+        },
+        "backend": {
+          "label": "本机监督与调度"
+        },
+        "security": {
+          "label": "隔离与核验"
+        },
+        "external": {
+          "label": "外部开发进程"
+        },
+        "database": {
+          "label": "本地存储"
+        }
+      }
+    }
+  },
+  "layout": {
+    "mode": "auto"
+  },
+  "components": [
+    {
+      "id": "buddy",
+      "type": "frontend",
+      "icon": "mobile",
+      "label": "WorkBuddy",
+      "sublabel": "手机端 ⇄ 桌面端",
+      "detail": "手机经桌面会话派单和主动查询。桌面可直接交互，不开放手机直连队列。见设计 06 §3。"
+    },
+    {
+      "id": "desk",
+      "type": "frontend",
+      "icon": "mail",
+      "label": "专用工作区",
+      "sublabel": "文件收件 · 只读任务卡",
+      "detail": "桌面端仅投递结构化请求并读取派生视图。卡片可按已提交事件重建。见设计 07 §1。"
+    },
+    {
+      "id": "cli",
+      "type": "frontend",
+      "icon": "terminal",
+      "label": "本机 CLI",
+      "sublabel": "管理命令 · 查询",
+      "detail": "本机命令与文件入口共享控制版本、去重和只读查询语义。见设计 06 §3。"
+    },
+    {
+      "id": "guard",
+      "type": "backend",
+      "icon": "eye",
+      "label": "外层守护进程",
+      "sublabel": "手动启动 · 限次重启",
+      "detail": "负责单实例和退避。重启后监督器先核对在途进程和授权。见设计 07 §5。"
+    },
+    {
+      "id": "supervisor",
+      "type": "backend",
+      "icon": "server",
+      "label": "监督器",
+      "sublabel": "唯一队列写入者",
+      "detail": "受理命令，驱动状态机，短事务持久化。执行期间仍可受理查询和取消。见设计 06 §4、§5。",
+      "emphasis": true
+    },
+    {
+      "id": "state",
+      "type": "database",
+      "icon": "database",
+      "label": "SQLite 队列",
+      "sublabel": "检查点 · 预留 · 唯一回执",
+      "detail": "保存操作号、代次、事件与待办。监督器是唯一写入者，外部调用在提交后启动。见设计 06 §4。"
+    },
+    {
+      "id": "host",
+      "type": "security",
+      "icon": "lock",
+      "label": "进程管理器",
+      "sublabel": "单执行位 · 核验授权",
+      "detail": "按项目准备临时环境，核对权限并限制资源。旧写入者未排除时冻结执行位。见设计 07 §5。"
+    },
+    {
+      "id": "direct",
+      "type": "external",
+      "icon": "edit",
+      "label": "A · Codex CLI",
+      "sublabel": "只读生成 → 一次授权写入",
+      "detail": "独立写入程序只写获准副本。封存后由另一个只读 Codex 会话检查真实差异和公开测试。见设计 07 §3。"
+    },
+    {
+      "id": "delegated",
+      "type": "external",
+      "icon": "bot",
+      "label": "B · 只读 Codex",
+      "sublabel": "经桥接委派 CodeBuddy 写",
+      "detail": "relay、Agent Rack、只读 Codex、Bridge 与受限 CodeBuddy 组成单次链。交付后主控逐项复核。见设计 07 §3。"
+    },
+    {
+      "id": "seal",
+      "type": "security",
+      "icon": "key",
+      "label": "回收与封存",
+      "sublabel": "确认退出 · 撤权 · 核差异",
+      "detail": "宿主确认写入者及后代退出、锁释放和范围一致，再封存。结果未知时先按操作号对账。见设计 06 §5。"
+    },
+    {
+      "id": "store",
+      "type": "database",
+      "icon": "bucket",
+      "label": "只读证据目录",
+      "sublabel": "候选 · 差异 · 报告 · 补丁",
+      "detail": "由监督器侧的受信逻辑发布。复核证据和报告按摘要绑定原候选，开发进程无权改写。见设计 06 §4。"
+    },
+    {
+      "id": "verify",
+      "type": "security",
+      "icon": "search",
+      "label": "独立验收进程",
+      "sublabel": "无模型凭据 · 受限测试",
+      "detail": "进程管理器按已提交待办拉起，按冻结合同在临时副本运行适用工具。候选程序无法读取私有预期。见设计 07 §4。"
+    },
+    {
+      "id": "decision",
+      "type": "backend",
+      "icon": "decision",
+      "label": "工作流裁决",
+      "sublabel": "身份匹配 · 必检全过 · 未取消",
+      "detail": "角色、合同、代次、环境和交付证据均需匹配。末步才可结单。业务失败有限返工，证据冲突待复核。见设计 06 §5。",
+      "emphasis": true
+    }
+  ],
+  "connections": [
+    {
+      "id": "buddy-desk",
+      "from": "buddy",
+      "to": "desk",
+      "label": "桌面投递",
+      "variant": "emphasis"
+    },
+    {
+      "id": "desk-buddy",
+      "from": "desk",
+      "to": "buddy",
+      "label": "主动查卡",
+      "variant": "dashed"
+    },
+    {
+      "id": "desk-supervisor",
+      "from": "desk",
+      "to": "supervisor",
+      "label": "读取请求",
+      "variant": "emphasis",
+      "detail": "监督器读取专用收件区，普通查询不改变任务。见设计 07 §1。"
+    },
+    {
+      "id": "supervisor-desk",
+      "from": "supervisor",
+      "to": "desk",
+      "label": "发布任务卡",
+      "variant": "dashed"
+    },
+    {
+      "id": "cli-supervisor",
+      "from": "cli",
+      "to": "supervisor",
+      "label": "控制与查询"
+    },
+    {
+      "id": "supervisor-cli",
+      "from": "supervisor",
+      "to": "cli",
+      "label": "返回状态",
+      "variant": "dashed"
+    },
+    {
+      "id": "guard-supervisor",
+      "from": "guard",
+      "to": "supervisor",
+      "label": "启动或恢复"
+    },
+    {
+      "id": "supervisor-state",
+      "from": "supervisor",
+      "to": "state",
+      "label": "提交状态",
+      "variant": "emphasis"
+    },
+    {
+      "id": "state-supervisor",
+      "from": "state",
+      "to": "supervisor",
+      "label": "读取检查点"
+    },
+    {
+      "id": "supervisor-host",
+      "from": "supervisor",
+      "to": "host",
+      "label": "提交后派发",
+      "variant": "emphasis"
+    },
+    {
+      "id": "host-direct",
+      "from": "host",
+      "to": "direct",
+      "label": "选 A",
+      "variant": "security"
+    },
+    {
+      "id": "host-delegated",
+      "from": "host",
+      "to": "delegated",
+      "label": "选 B",
+      "variant": "security"
+    },
+    {
+      "id": "direct-seal",
+      "from": "direct",
+      "to": "seal",
+      "label": "写入程序退出",
+      "variant": "emphasis"
+    },
+    {
+      "id": "delegated-seal",
+      "from": "delegated",
+      "to": "seal",
+      "label": "受限作者退出",
+      "variant": "emphasis"
+    },
+    {
+      "id": "seal-store",
+      "from": "seal",
+      "to": "store",
+      "label": "核对后封存",
+      "variant": "emphasis"
+    },
+    {
+      "id": "seal-decision",
+      "from": "seal",
+      "to": "decision",
+      "label": "不明先对账",
+      "variant": "dashed",
+      "detail": "写入事实无法确认时待复核，不重复启动写入者。见设计 07 §5。"
+    },
+    {
+      "id": "host-verify",
+      "from": "host",
+      "to": "verify",
+      "label": "复核后启动",
+      "variant": "security"
+    },
+    {
+      "id": "store-verify",
+      "from": "store",
+      "to": "verify",
+      "label": "只读候选",
+      "variant": "emphasis"
+    },
+    {
+      "id": "verify-decision",
+      "from": "verify",
+      "to": "decision",
+      "label": "逐项报告",
+      "variant": "emphasis",
+      "detail": "监督器校验协议并封存报告，核心检查必检项。验收中断只补验原候选。见设计 07 §4。"
+    },
+    {
+      "id": "decision-supervisor",
+      "from": "decision",
+      "to": "supervisor",
+      "label": "通过或返工",
+      "variant": "emphasis",
+      "detail": "通过则提交步骤凭证，末步且交付齐全才签发唯一回执。失败按预算返工或停下待复核，已取消不得报成功。见设计 06 §5。"
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "监督进程 · Rust",
+      "wraps": [
+        "supervisor",
+        "host",
+        "decision"
+      ]
+    },
+    {
+      "kind": "security-group",
+      "label": "开发进程 · 仅写临时副本",
+      "wraps": [
+        "direct",
+        "delegated"
+      ]
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "切换分工的时机",
+      "items": [
+        "A 由独立会话复核，B 由只读主控逐项复核。两者都要独立验收。",
+        "旧写入者已退出且本步通过，下一步才可换人。"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "回执与恢复",
+      "items": [
+        "末步交付齐全才签发唯一成功回执，取消先提交则禁止成功。",
+        "验收中断只补验原候选。写入对账无结论时停下待复核。"
+      ]
+    }
+  ]
+}

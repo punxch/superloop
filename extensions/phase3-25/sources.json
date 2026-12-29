@@ -1,0 +1,31 @@
+{
+  "database": {
+    "regression.json": "af637c6b47a20fcf1f104dcbf9e81511b6f1abb55dac3dc46b2f27010390d011",
+    "units.py": "239f81a3dbda4d00a4e9721f58b3c70eaf6c3de7d20ff8a6e4590e124a28a001",
+    "upgrade.py": "b04a45287819da44f9719d4bbbae33d382a0a2fdf941b08adef5a25ecde93b48",
+    "v1.sql": "c82a90d54180799124887133715e0ea1e4a771f417a8d79d486adb3e22aa2537"
+  },
+  "modules": {
+    "dispatch.py": "91372ff21e3d29aba980074f9735a127c6428097ef2d752038a2345278cd3d9c",
+    "invoice.mjs": "798d118be471971e838a739e73eeb51c79d3c2e16a0f0f70413c3b8bc1daf68a",
+    "regression.json": "af637c6b47a20fcf1f104dcbf9e81511b6f1abb55dac3dc46b2f27010390d011",
+    "units.py": "239f81a3dbda4d00a4e9721f58b3c70eaf6c3de7d20ff8a6e4590e124a28a001"
+  },
+  "multi": {
+    "quote.py": "cee21c9ccba3a227cbd45851859ee1b64a9cb9a74c70e66f8ea5d1d371d26792",
+    "regression.json": "7687f435063d7c758af710aba9e62429f71fdadef380140396913feb3a72f7d4",
+    "returns.py": "239f81a3dbda4d00a4e9721f58b3c70eaf6c3de7d20ff8a6e4590e124a28a001",
+    "units.py": "239f81a3dbda4d00a4e9721f58b3c70eaf6c3de7d20ff8a6e4590e124a28a001"
+  },
+  "pure": {
+    "quote.py": "f5e5c5e3abee35f65af5666dd2d3f287b056dddbcccb8a45d67e1cb402c348da",
+    "regression.json": "33f51678d023fa6df41757d23525a81e66bcac9e97af97ca532cc125c7a9cf43",
+    "units.py": "239f81a3dbda4d00a4e9721f58b3c70eaf6c3de7d20ff8a6e4590e124a28a001"
+  },
+  "web": {
+    "index.html": "8ac284980617d9199d5c3b3dfcb03db6fe8f988cac871f1fb02e3c3c0a2f31bc",
+    "regression.json": "af637c6b47a20fcf1f104dcbf9e81511b6f1abb55dac3dc46b2f27010390d011",
+    "service.py": "a664f7cfb3fbfecb257253c4f1eca9d798a9686551aa2dd56ad3bc95954d1ba6",
+    "units.py": "239f81a3dbda4d00a4e9721f58b3c70eaf6c3de7d20ff8a6e4590e124a28a001"
+  }
+}

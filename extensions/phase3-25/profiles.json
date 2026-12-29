@@ -1,0 +1,7 @@
+{
+  "pure": {"limits":{"units.py":6},"modes":["A","B"],"checks":["public","private","field"],"lock":1},
+  "multi": {"limits":{"units.py":7,"returns.py":4},"modes":["A","B"],"checks":["public","private","field"],"lock":2},
+  "database": {"limits":{"units.py":8},"modes":["A","B"],"checks":["public","private","database"],"lock":1},
+  "web": {"limits":{"units.py":9},"modes":["A","B"],"checks":["public","private","web"],"lock":2},
+  "modules": {"limits":{"units.py":10},"modes":["A","B"],"checks":["public","private","modules"],"lock":1}
+}

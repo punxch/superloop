@@ -1,0 +1,12 @@
+[package]
+name = "superloop"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+superloop-app.workspace = true
+superloop-adapters.workspace = true
+superloop-contracts.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
