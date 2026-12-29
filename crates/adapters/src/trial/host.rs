@@ -16,6 +16,10 @@ pub(super) fn git(path: &Path, args: &[&str]) -> Result<()> {
         .env_clear()
         .env("HOME", "/var/empty")
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CEILING_DIRECTORIES",
+            path.parent().context("工作副本缺少父目录")?,
+        )
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("PATH", "/usr/bin:/bin")
         .args([
@@ -126,13 +130,13 @@ impl Lab {
         action: &str,
         request: Value,
     ) -> Result<Option<Value>> {
-        let extension =
-            if self.step.is_some() && matches!(script, "codex_actor" | "delegate" | "verifier") {
-                "extensions/phase3-24d"
-            } else {
-                "extensions/phase3-24c"
-            };
-        let implementation = self.root.join(extension).join(format!("{script}.py"));
+        let implementation = match (self.step.is_some(), script) {
+            (true, "buddy" | "delegate") => self.root.join("extensions/pilot/author.py"),
+            (true, "codex_actor" | "verifier") => {
+                self.root.join(format!("extensions/phase3-24d/{script}.py"))
+            }
+            _ => self.root.join(format!("extensions/phase3-24c/{script}.py")),
+        };
         ensure!(self.tools.contains_key(&implementation), "未登记的适配器");
         self.check_tools()?;
         let reserve = match action {

@@ -21,8 +21,8 @@ const BASE: &str = "var/phase3-27";
 const RUNS: &str = "var/phase3-24c";
 pub const HELP: &str = "superloop pilot  3.27 本机试用，仅限内置临时工程
   doctor | version                     检查版本、环境和当前入口
-  activate 0.3.27+1 | start              选择已安装试用版，手动前台启动
-  switch 0.3.27+1|0.3.27               停机核账后切换，回到首版只开放查询
+  activate 0.3.27+3 | start              选择已安装试用版，手动前台启动
+  switch 0.3.27+3|0.3.27               停机核账后切换，回到首版只开放查询
   project 窗口 请求号 工程 A|B          派发 pure|multi|database|web|modules，消耗模型额度
   card 窗口 | status [窗口]             查看中文任务卡或完整 JSON
   submit 窗口 请求号 A|B 限幅值         派发一次，消耗模型额度
@@ -146,7 +146,7 @@ fn home() -> Result<PathBuf> {
 }
 fn control(base: &Path) -> Result<Control> {
     let state: Control = serde_json::from_slice(
-        &raw(&base.join("control.json")).context("尚未激活，先运行 pilot activate 0.3.27+1")?,
+        &raw(&base.join("control.json")).context("尚未激活，先运行 pilot activate 0.3.27+3")?,
     )?;
     ensure!(
         state.version == VERSION && state.root == identity(base)?,

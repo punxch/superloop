@@ -363,3 +363,26 @@ fn interrupted_final_is_billed_only_with_matching_author_and_eof() -> Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn delivery_applies_and_reverts_inside_an_outer_repository() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let base = root.path().canonicalize()?;
+    git(&base, &["init", "-q"])?;
+    let tree = base.join("sealed");
+    fs::create_dir(&tree)?;
+    let patch = base.join("diff.patch");
+    fs::write(
+        &patch,
+        "--- a/units.py\n+++ b/units.py\n@@ -1 +1 @@\n-old\n+new\n",
+    )?;
+    fs::write(tree.join("units.py"), "old\n")?;
+    fs::write(base.join("units.py"), "outer\n")?;
+    let path = patch.to_str().unwrap();
+    git(&tree, &["apply", path])?;
+    assert_eq!(fs::read(tree.join("units.py"))?, b"new\n");
+    git(&tree, &["apply", "--reverse", path])?;
+    assert_eq!(fs::read(tree.join("units.py"))?, b"old\n");
+    assert_eq!(fs::read(base.join("units.py"))?, b"outer\n");
+    Ok(())
+}

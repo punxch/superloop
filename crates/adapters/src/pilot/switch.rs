@@ -4,14 +4,25 @@ use std::collections::BTreeSet;
 pub(super) const OLD: &str = "0.3.27";
 const OLD_SHA: &str = "677053a22d78fbb3040a76b5c97c0dce70e4c09ef5d1e458e38404735d4e6f4f";
 
-fn previous_build() -> Result<()> {
-    let bytes = raw(Path::new("releases/0.3.27/manifest.json"))?;
-    ensure!(sha(&bytes) == OLD_SHA, "首版清单不符");
+const HISTORY: [(&str, &str); 2] = [
+    (
+        "0.3.27+1",
+        "ce989ad8fb93f23e1e9dfaee1321bc3394c9afe4632ffc1ccbf20deafc735721",
+    ),
+    (
+        "0.3.27+2",
+        "3f6196daa17bcd55fbf88ca88e949dd7600e9f67ca1cd8d9e5d7aab4b90e0f37",
+    ),
+];
+
+fn previous_build(version: &str, expected: &str) -> Result<()> {
+    let bytes = raw(&Path::new("releases").join(version).join("manifest.json"))?;
+    ensure!(sha(&bytes) == expected, "旧版清单不符 {version}");
     let manifest: Value = serde_json::from_slice(&bytes)?;
-    for (file, digest) in manifest["files"].as_object().context("首版缺少清单")? {
+    for (file, digest) in manifest["files"].as_object().context("旧版缺少清单")? {
         ensure!(
             sha(&raw(Path::new(file))?) == *digest,
-            "首版文件变化 {file}"
+            "旧版文件变化 {version} {file}"
         );
     }
     Ok(())
@@ -28,7 +39,12 @@ fn reconcile(base: &Path, new_sha: &str) -> Result<Value> {
         let dir = window(base, w)?;
         let seal = guard::closed(&dir, w)?;
         let build = read(&dir.join("binding.json"))?["manifest"].clone();
-        ensure!(build == OLD_SHA || build == new_sha, "存在未知版本的窗口");
+        ensure!(
+            build == OLD_SHA
+                || build == new_sha
+                || HISTORY.iter().any(|(_, digest)| build == *digest),
+            "存在未知版本的窗口"
+        );
         let status = card(&dir, w)?;
         let book: Book = serde_json::from_value(status["book"].clone())?;
         ensure!(
@@ -105,6 +121,36 @@ fn check(ctl: &Control, base: &Path, new_sha: &str, windows: &Value) -> Result<(
     Ok(())
 }
 
+fn check_handover(
+    path: &Path,
+    version: &str,
+    digest: &str,
+    root: [u64; 2],
+    windows: &Value,
+) -> Result<()> {
+    let entry = read(path).with_context(|| format!("无法读取历史试用版交接记录 {version}"))?;
+    let prior: Control = serde_json::from_value(entry["control"].clone())?;
+    let saved = entry["windows"].as_object().context("缺少历史交接记录")?;
+    let actual = windows.as_object().unwrap();
+    ensure!(
+        prior.version == version
+            && prior.manifest == digest
+            && prior.root == root
+            && prior.owner == 0
+            && prior.phase == Phase::RolledBack
+            && prior
+                .window
+                .as_ref()
+                .is_some_and(|w| windows[w]["manifest"] == digest)
+            && saved.iter().all(|(w, v)| actual.get(w) == Some(v))
+            && actual
+                .iter()
+                .all(|(w, v)| v["manifest"] != digest || saved.get(w) == Some(v)),
+        "历史试用版交接不符 {version}"
+    );
+    Ok(())
+}
+
 pub(super) fn select(target: &str) -> Result<Value> {
     ensure!(
         matches!(target, OLD | VERSION),
@@ -114,7 +160,7 @@ pub(super) fn select(target: &str) -> Result<Value> {
     let _admin = admin(&base)?;
     let _slot = lock(&Path::new(RUNS).join("slot"))?;
     let new_sha = package::check(true)?;
-    previous_build()?;
+    previous_build(OLD, OLD_SHA)?;
     let path = base.join("control.json");
     let current: Control = serde_json::from_slice(&raw(&path)?)?;
     ensure!(
@@ -142,6 +188,33 @@ pub(super) fn select(target: &str) -> Result<Value> {
         root: current.root,
         owner: 0,
     };
+    for item in fs::read_dir(&parked)? {
+        let item = item?;
+        let name = item.file_name();
+        let version = name
+            .to_str()
+            .and_then(|n| n.strip_suffix(".json"))
+            .context("交接记录名异常")?;
+        ensure!(
+            item.file_type()?.is_file()
+                && (matches!(version, OLD | VERSION) || HISTORY.iter().any(|(v, _)| version == *v)),
+            "未知版本交接记录 {version}"
+        );
+    }
+    for (version, digest) in HISTORY {
+        let path = record(version);
+        if windows
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|v| v["manifest"] == digest)
+        {
+            previous_build(version, digest)?;
+            check_handover(&path, version, digest, current.root, &windows)?;
+        } else {
+            ensure!(!path.try_exists()?, "历史试用版窗口缺失 {version}");
+        }
+    }
     for version in [OLD, VERSION] {
         if record(version).try_exists()? {
             let entry = read(&record(version))?;
@@ -153,7 +226,7 @@ pub(super) fn select(target: &str) -> Result<Value> {
                         .as_object()
                         .context("缺少交接记录")?
                         .iter()
-                        .all(|(w, v)| windows[w] == *v),
+                        .all(|(w, v)| windows.get(w) == Some(v)),
                 "先前交接记录发生变化"
             );
             if version == target {
@@ -170,4 +243,52 @@ pub(super) fn select(target: &str) -> Result<Value> {
     )?;
     save(&path, &next)?;
     Ok(json!({"selected":next,"windows":windows,"changed":true}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_historical_build_requires_its_complete_rollback_record() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = [1, 2];
+        for (version, digest) in HISTORY {
+            let path = dir.path().canonicalize()?.join(format!("{version}.json"));
+            let mut windows = json!({
+                "first": {"manifest":digest,"receipts":["one"]},
+                "last": {"manifest":digest,"receipts":["two"]},
+            });
+            let mut entry = json!({
+                "control": {"version":version,"manifest":digest,"phase":"rolled_back",
+                    "window":"last","root":root,"owner":0},
+                "windows":windows,
+            });
+            windows["later"] = json!({"manifest":"current"});
+            let validate = || check_handover(&path, version, digest, root, &windows);
+            assert!(validate().is_err());
+            save(&path, &entry)?;
+            validate()?;
+            for (field, bad) in [
+                ("phase", json!("stopped")),
+                ("manifest", json!(OLD_SHA)),
+                ("window", json!("later")),
+                ("owner", json!(1)),
+                ("version", json!(OLD)),
+                ("root", json!([2, 3])),
+            ] {
+                let mut changed = entry.clone();
+                changed["control"][field] = bad;
+                save(&path, &changed)?;
+                assert!(validate().is_err(), "{version} {field}");
+            }
+            entry["windows"]["first"]["receipts"] = json!([]);
+            save(&path, &entry)?;
+            assert!(validate().is_err());
+            entry["windows"].as_object_mut().unwrap().remove("first");
+            save(&path, &entry)?;
+            assert!(validate().is_err());
+        }
+        Ok(())
+    }
 }

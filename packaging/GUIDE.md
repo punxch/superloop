@@ -1,4 +1,4 @@
-# Superloop 0.3.27+1 本机试用指南
+# Superloop 0.3.27+3 本机试用指南
 
 本版适用于登记的 Apple 芯片 Mac 和正常挂载的指定外置卷。只运行内置样本。模型写入范围限临时副本中的 `units.py` 和多文件样本的 `returns.py`。交付物是补丁和报告。不要把真实仓库、凭据或用户数据放进试用目录。
 
@@ -6,18 +6,20 @@
 
 在每个运行试用程序的终端设置 `SUPERLOOP_VOLUME`。把下方的 `示例卷` 换成已登记的外置卷名，只填卷名，不含目录分隔符。若 `pilot doctor` 返回 `volume: false`，先核对卷名、挂载位置和当前目录所在的设备。
 
-已有首版运行区时，先按下方的“版本切换与回退”升级。新安装按下列步骤激活。独立安装时，在同一台机器的指定卷上新建空目录，从包所在目录用 `shasum -a 256 -c superloop-0.3.27+1-macos-arm64.tar.gz.sha256` 检查文件，再用 `tar -xzf superloop-0.3.27+1-macos-arm64.tar.gz -C 新建的空目录` 解包。切换到解包根目录。请保留原版本及数据，禁止解包覆盖原安装。
+已有首版运行区时，先按下方的“版本切换与回退”升级。新安装按下列步骤激活。独立安装时，在同一台机器的指定卷上新建空目录，从包所在目录用 `shasum -a 256 -c superloop-0.3.27+3-macos-arm64.tar.gz.sha256` 检查文件，再用 `tar -xzf superloop-0.3.27+3-macos-arm64.tar.gz -C 新建的空目录` 解包。切换到解包根目录。请保留原版本及数据，禁止解包覆盖原安装。
 
 ```sh
 export SUPERLOOP_VOLUME='示例卷'
-SL=./releases/0.3.27+1/superloop
+SL=./releases/0.3.27+3/superloop
 "$SL" --version
 "$SL" pilot doctor
-"$SL" pilot activate 0.3.27+1
+"$SL" pilot activate 0.3.27+3
 "$SL" pilot start
 ```
 
 确认 `verified` 和 `A` 为 true 后再激活。A 要求 Git、系统沙箱、Homebrew Python 3.14、Codex 和本机已配置的登录。B 还依赖本机 Node、CodeBuddy、原有 Bridge、Agent Rack 和独立登录环境。发行包不含第三方执行器、登录文件或历史数据。独立解包默认只配有 A 的适配材料。诊断只查本地文件，登录有效性由实际调用确认。用户自行管理登录。
+
+B 的 CodeBuddy CLI 还须支持 `--system-prompt`。作者收到固定的单文件编辑说明和原任务。缺少该选项时，执行前的能力探测会拒绝委派。试用入口不接受自定义提示或权限参数。
 
 保持首个终端运行。记录输出中的窗口号。出现 `OPEN` 后，在同一根目录另开终端，把下方的示例窗口号换成实际值。试用程序不注册系统服务，不操作 WorkBuddy。
 
@@ -38,7 +40,7 @@ SL=./releases/0.3.27+1/superloop
 **派单会消耗模型额度。** A 由 Codex 直接开发。B 由 Codex 主控、CodeBuddy 开发。多文件工程每项调用两次组件流程，完成整体验收后只出一份队列回执。原 `pilot submit 窗口 请求号 A|B 限幅值` 仍只运行 units，限幅值为 3 至 99 的整数。每次试用只开一个窗口，任一时刻只执行一个步骤。不要并行使用其他安装目录。
 
 ```sh
-SL=./releases/0.3.27+1/superloop
+SL=./releases/0.3.27+3/superloop
 W=P0123456789
 "$SL" pilot status "$W"
 "$SL" pilot project "$W" req01 pure A
@@ -67,13 +69,15 @@ W=P0123456789
 
 ## 版本切换与回退
 
+若已有 +1 或 +2 窗口，先用能识别全部现有窗口的版本完成备份、恢复、回退并切回 0.3.27。保留各版程序、清单和交接记录。+3 核对 +1 和 +2 的已关闭历史，不接管在途任务。创建 +3 窗口后，切换须使用 +3 程序。回退目标仍为 0.3.27。
+
 从 0.3.27 升级时，先在原目录用旧程序停机，备份并恢复每个历史窗口。把新版解包到旁侧空目录，核对两份清单中共用文件的摘要一致。仅将新增文件按清单放入原目录，不覆盖共用脚本、旧版程序或运行区。以下命令均在两版共存的根目录执行。
 
 ```sh
-SL=./releases/0.3.27+1/superloop
+SL=./releases/0.3.27+3/superloop
 OLD=./releases/0.3.27/superloop
 "$SL" pilot doctor
-"$SL" pilot switch 0.3.27+1
+"$SL" pilot switch 0.3.27+3
 "$SL" pilot start
 ```
 
@@ -85,7 +89,7 @@ OLD=./releases/0.3.27/superloop
 "$SL" pilot status "$W"
 ```
 
-确认 `rolled_back`、`open=false` 和原回执。此时禁止启动与派单。需要重新试用时，先核对已处理请求和残留预留，再选择 `pilot activate 0.3.27+1`，手动 `pilot start` 创建不同窗口。两版共存时，可继续回到首版。
+确认 `rolled_back`、`open=false` 和原回执。此时禁止启动与派单。需要重新试用时，先核对已处理请求和残留预留，再选择 `pilot activate 0.3.27+3`，手动 `pilot start` 创建不同窗口。两版共存时，可继续回到首版。
 
 ```sh
 "$SL" pilot switch 0.3.27

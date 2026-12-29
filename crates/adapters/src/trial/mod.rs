@@ -23,6 +23,47 @@ fn digest(bytes: &[u8]) -> String {
 fn hash(path: impl AsRef<Path>) -> Result<String> {
     Ok(digest(&fs::read(path)?))
 }
+fn check_tool(path: &Path, expected: &str, actual: String) -> Result<()> {
+    ensure!(
+        actual == expected,
+        "工具在运行中发生变化 {}",
+        path.display()
+    );
+    Ok(())
+}
+fn check_tool_files(tools: &BTreeMap<PathBuf, String>, codebuddy: &Path) -> Result<()> {
+    let Some(expected) = tools.get(codebuddy).filter(|_| tools.len() > 1) else {
+        for (path, expected) in tools {
+            check_tool(path, expected, hash(path)?)?;
+        }
+        return Ok(());
+    };
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new().spawn_scoped(scope, || {
+            let mut sha = Sha256::new();
+            std::io::copy(&mut File::open(codebuddy)?, &mut sha)?;
+            check_tool(codebuddy, expected, format!("{:x}", sha.finalize()))
+        })?;
+        let mut failure = None;
+        for (path, expected) in tools {
+            if path == codebuddy {
+                continue;
+            }
+            if let Err(err) = hash(path).and_then(|actual| check_tool(path, expected, actual)) {
+                failure = Some((path, err));
+                break;
+            }
+        }
+        let buddy = worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("CodeBuddy 校验线程异常"))?;
+        match failure {
+            None => buddy,
+            Some((path, err)) if path.as_path() < codebuddy => Err(err),
+            Some((_, err)) => buddy.and(Err(err)),
+        }
+    })
+}
 fn readonly(path: &Path) -> Result<()> {
     Ok(fs::set_permissions(
         path,
@@ -70,14 +111,7 @@ impl Lab {
         Ok(())
     }
     fn check_tools(&self) -> Result<()> {
-        for (p, expected) in &self.tools {
-            ensure!(
-                hash(p)? == *expected,
-                "工具在运行中发生变化 {}",
-                p.display()
-            );
-        }
-        Ok(())
+        check_tool_files(&self.tools, Path::new("/opt/homebrew/bin/codebuddy"))
     }
     fn apply(&mut self, command: Command, facts: Vec<Fact>, expected: Effect) -> Result<()> {
         let input = Input {
@@ -388,6 +422,73 @@ impl Lab {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_checks_reread_both_files_after_changes_and_removal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let buddy = dir.path().join("codebuddy");
+        let codex = dir.path().join("codex");
+        let original = vec![1; 1024 * 1024 + 1];
+        let mut changed = original.clone();
+        *changed.last_mut().unwrap() = 2;
+        let mut tools = BTreeMap::new();
+        for path in [&buddy, &codex] {
+            fs::write(path, &original)?;
+            tools.insert(path.clone(), digest(&original));
+            check_tool_files(&tools, &buddy)?;
+        }
+        for path in [&buddy, &codex] {
+            fs::write(path, &changed)?;
+            let error = check_tool_files(&tools, &buddy).unwrap_err();
+            assert!(error.to_string().contains(path.to_str().unwrap()));
+            fs::remove_file(path)?;
+            let error = check_tool_files(&tools, &buddy).unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::NotFound
+            );
+            fs::write(path, &original)?;
+            check_tool_files(&tools, &buddy)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tool_checks_report_the_first_changed_path_in_registry_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let buddy = dir.path().join("codebuddy");
+        let mut tools = BTreeMap::new();
+        for name in ["codex", "codebuddy", "bridge"] {
+            let path = dir.path().join(name);
+            fs::write(&path, "changed")?;
+            tools.insert(path.clone(), digest(b"original"));
+            let error = check_tool_files(&tools, &buddy).unwrap_err();
+            assert!(error.to_string().contains(path.to_str().unwrap()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_call_still_verifies_tools_before_stopping_without_a_reservation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut lab = Lab::setup(dir.path().into(), dir.path().into(), None)?;
+        let script = "extensions/phase3-24c/buddy.py";
+        let path = dir.path().join(script);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(&path, "pass")?;
+        lab.register(script)?;
+        fs::write(dir.path().join("vault/cancel"), "")?;
+        fs::write(&path, "changed")?;
+        let error = lab.call("buddy", "probe", Value::Null).unwrap_err();
+        assert!(error.to_string().contains(script));
+        fs::write(&path, "pass")?;
+        assert!(lab.call("buddy", "probe", Value::Null).is_err());
+        let calls: i64 = lab
+            .db
+            .query_row("SELECT count(*) FROM calls", [], |r| r.get(0))?;
+        assert_eq!(calls, 0);
+        Ok(())
+    }
 
     #[test]
     fn quarantine_revokes_even_when_only_the_permit_was_created() -> Result<()> {

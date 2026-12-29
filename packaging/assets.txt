@@ -6,6 +6,10 @@ extensions/phase3-24c/relay.mjs
 extensions/phase3-24c/verifier.py
 extensions/phase3-24d/codex_actor.py
 extensions/phase3-24d/delegate.py
+extensions/pilot/delegate.py
+extensions/pilot/author.py
+extensions/pilot/bridge.mjs
+extensions/pilot/project_git.py
 extensions/phase3-24d/variant.py
 extensions/phase3-24d/verifier.py
 extensions/phase3-25/field.py

@@ -105,7 +105,7 @@ fn call(dir: &Path, action: &str, args: &[&str]) -> Result<Value> {
         .env_clear()
         .env("PATH", "/usr/bin:/bin:/opt/homebrew/bin")
         .env("HOME", dir)
-        .args(["-IB", "extensions/phase3-25/project.py", action])
+        .args(["-IB", "extensions/pilot/project_git.py", action])
         .arg(dir)
         .args(args)
         .stdin(std::process::Stdio::null())

@@ -2,7 +2,7 @@
 
 Superloop 在本机调度 AI 开发任务。监督器把请求写入 SQLite 队列，限制可写文件和用量，独立验收候选副本，交付补丁和报告。
 
-**当前试用版 0.3.27+1** 只接受五类登记的临时工程和内置 `units` 样本。手动启动，一次执行一个步骤。WorkBuddy 桌面直连和真实工程入口保持关闭。
+**当前试用版 0.3.27+3** 只接受五类登记的临时工程和内置 `units` 样本。手动启动，一次执行一个步骤。WorkBuddy 桌面直连和真实工程入口保持关闭。
 
 [设计目录](design/README.md) · [路线图](ROADMAP.md) · [试用指南](packaging/GUIDE.md)
 
@@ -28,10 +28,10 @@ cargo build --workspace --release --locked
 ```sh
 export SUPERLOOP_VOLUME='示例卷'
 pilot_root=$(python3.14 -IBS packaging/package.py)
-(cd "$pilot_root" && ./releases/0.3.27+1/superloop pilot doctor)
+(cd "$pilot_root" && ./releases/0.3.27+3/superloop pilot doctor)
 ```
 
-试用程序核对安装路径、文件摘要、指定外置卷的挂载位置和本机工具路径。A 依赖 Codex CLI。B 还需要 CodeBuddy CLI、Node、Bridge 和 Agent Rack。登录凭据、第三方工具和旧版安装均由本机提供。新解包目录缺少 B 的桥接依赖时，诊断会列出缺项。**实际派单会消耗模型额度。** 激活、派单、取件和回退见[操作指南](packaging/GUIDE.md)。
+试用程序核对安装路径、文件摘要、指定外置卷的挂载位置和本机工具路径。A 依赖 Codex CLI。B 还需要支持 `--system-prompt` 的 CodeBuddy CLI、Node、Bridge 和 Agent Rack。登录凭据、第三方工具和旧版安装均由本机提供。新解包目录缺少 B 的桥接依赖时，诊断会列出缺项。**实际派单会消耗模型额度。** 激活、派单、取件和回退见[操作指南](packaging/GUIDE.md)。
 
 ## 两种分工
 
@@ -40,7 +40,9 @@ pilot_root=$(python3.14 -IBS packaging/package.py)
 | A | 只读 Codex 生成内容，独立写入程序凭一次授权落盘，另一个只读会话复核差异和公开测试。 |
 | B | Codex 主控通过 Bridge 委派 CodeBuddy 在受限副本写入，再复核实际差异和公开测试。 |
 
-监督器确认写入者退出并封存候选。只有独立验收通过且交付证据齐全，队列才签发成功回执。最近五轮配对演练的范围与结果见[3.27 评估](design/08-migration.md#327-五轮配对与性能复核)。
+监督器确认写入者退出并封存候选。只有独立验收通过且交付证据齐全，队列才签发成功回执。
+
+[B 作者五轮复测](design/10-pilot-author.md)以 [0.3.27+2](design/09-pilot-performance.md) 为基线。固定单文件编辑说明后，CodeBuddy 作者输入减少 39.90%，B 总用量减少 10.71%。25 项 B 都省了 token，24 项更快。A 同期也提速，耗时变化不能全部归因于作者优化。
 
 ## 仓库结构
 
@@ -48,7 +50,7 @@ pilot_root=$(python3.14 -IBS packaging/package.py)
 |---|---|
 | [crates](crates/) | Rust 工作区。包含决策核心、契约、应用调度、适配器和命令行入口。 |
 | [extensions](extensions/) | 执行器、写入授权、工程准备和独立验收所需的适配文件。 |
-| [tests](tests/) | 试用版使用的固定样本和依赖锁。保留清单中的原路径。 |
+| [tests](tests/) | 试用版固定样本、依赖锁和[分段用量与配对复核](tests/pilot/)。 |
 | [packaging](packaging/) | [资源清单](packaging/assets.txt)、打包程序和试用指南。 |
 | [design](design/README.md) | 当前设计、两张架构图、接口契约、迁移记录与早期方案。 |
 
