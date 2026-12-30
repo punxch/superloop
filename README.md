@@ -21,6 +21,23 @@ cargo build --workspace --release --locked
 
 默认测试覆盖独立于本机历史数据的行为。需要原始存档的回放保留了 `#[ignore]` 标记和来源说明。有配套本地资料时，可用 `cargo test --workspace --locked -- --include-ignored` 运行完整套件。
 
+## 提交与推送前的隐私检查
+
+新克隆的仓库需要单独启用 [Git 钩子](.githooks/)。在仓库根目录执行以下命令，需有 Python 3。若已有自定义钩子，先合并现有配置。
+
+```sh
+git config --local core.hooksPath .githooks
+git hook run pre-commit
+```
+
+提交时检查暂存文件、文件名、提交说明、作者和提交者。推送时复查待推分支和标签能访问的全部历史，包括后来已删除的内容和附注标签的创建者。检查只在本机运行。
+
+- 身份邮箱使用 GitHub 的 `noreply` 地址。在 [GitHub 邮箱设置](https://github.com/settings/emails) 复制自己的地址，用 `git config --local user.email '你的隐私邮箱'` 设置。检查作者和提交者时还要留意环境变量或 `--author` 覆盖。
+- 文件和说明中避免写入个人目录、卷名、主机名或真实邮箱。用相对路径、运行时配置和示例邮箱代替。钩子会放行 GitHub 隐私邮箱和 `example.com` 等示例域名。
+- 提交被拦截时，按提示修改并重新暂存。推送被拦截时，先修正含隐私信息的历史提交或标签，追加删除内容的提交仍会保留原记录。
+
+用 `python3 -IBS tests/test_privacy_hooks.py` 在临时仓库运行测试。钩子依靠模式匹配，无法识别任意编码或压缩包内的内容。未启用钩子的克隆及跳过校验的操作不受保护。
+
 ## 打包与诊断
 
 在登记的 Apple 芯片 Mac 上使用 Python 3.14。以下命令只在 `var/` 下新建候选版目录并诊断，不激活、不派单。保留原安装和队列。
