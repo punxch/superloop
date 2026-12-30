@@ -131,6 +131,42 @@ enum FileRejection {
     Policy,
 }
 
+fn classify(
+    parsed: serde_json::Result<Request>,
+    window: &str,
+    restricted: bool,
+) -> Result<Request, FileRejection> {
+    match parsed {
+        Err(_) => Err(FileRejection::Format),
+        Ok(r) if r.window != window => Err(FileRejection::Window),
+        Ok(r) if !r.valid(window) => Err(FileRejection::Protocol),
+        Ok(r) if restricted && !pilot::allowed(&r) => Err(FileRejection::Policy),
+        Ok(r) => Ok(r),
+    }
+}
+
+fn rejection(file: &str, reason: FileRejection, raw: &[u8]) -> Value {
+    json!({"file":file,"reason":reason,"sha256":format!("{:x}",Sha256::digest(raw))})
+}
+
+// Only the bytes that produced a pilot rejection can be handed over.
+// Legacy notices remain readable but cannot attest to a file retrospectively.
+pub(crate) fn rejected_file(dir: &Path, window: &str, event: &Value) -> Result<Vec<u8>> {
+    let name = field(event, "file")?;
+    ensure!(name.strip_suffix(".txt").is_some_and(identifier));
+    let path = dir.join(name);
+    ensure!(path.canonicalize()? == path, "拒绝文件路径异常");
+    let bytes = valid_file(&path)?;
+    let Err(reason) = classify(serde_json::from_slice(&bytes), window, true) else {
+        anyhow::bail!("拒绝文件可被受理");
+    };
+    ensure!(
+        *event == rejection(name, reason, &bytes),
+        "拒绝文件与事件不符"
+    );
+    Ok(bytes)
+}
+
 #[derive(Default)]
 struct Inbox {
     seen: HashSet<String>,
@@ -189,24 +225,21 @@ impl Inbox {
             {
                 break;
             }
-            let delivery = match serde_json::from_slice::<Request>(&raw) {
-                Err(ref e) if e.is_eof() && previous.0.elapsed() < Duration::from_secs(5) => {
-                    continue;
-                }
-                Err(_) => Err(FileRejection::Format),
-                Ok(r) if r.window != store.window => Err(FileRejection::Window),
-                Ok(r) if !r.valid(&store.window) => Err(FileRejection::Protocol),
-                Ok(r) if self.pilot.is_some() && !pilot::allowed(&r) => Err(FileRejection::Policy),
-                Ok(r) => Ok(r),
-            };
-            let request = match delivery {
+            let parsed = serde_json::from_slice::<Request>(&raw);
+            if parsed.as_ref().is_err_and(|e| e.is_eof())
+                && previous.0.elapsed() < Duration::from_secs(5)
+            {
+                continue;
+            }
+            let request = match classify(parsed, &store.window, self.pilot.is_some()) {
                 Ok(r) => r,
                 Err(reason) => {
-                    store.commit(
-                        "reject",
-                        json!({"file": file, "reason":reason}),
-                        store.book.clone(),
-                    )?;
+                    let detail = if self.pilot.is_some() {
+                        rejection(&file, reason, &raw)
+                    } else {
+                        json!({"file": file, "reason":reason})
+                    };
+                    store.commit("reject", detail, store.book.clone())?;
                     self.pending.remove(&file);
                     self.seen.insert(file);
                     publish_card(store)?;

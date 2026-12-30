@@ -84,6 +84,53 @@ fn previous_build(version: &str, expected: &str) -> Result<()> {
     Ok(())
 }
 
+// Every intake must have exactly one committed disposition. A closed card,
+// or the mere absence of a request, is never evidence of a rejection.
+fn reconcile_intake(dir: &Path, restored: &Path, w: &str) -> Result<()> {
+    let db = backup::stopped_db(&restored.join("queue.sqlite3"))?;
+    let inbox = dir.join("inbox");
+    let requests = dir.join("requests");
+    let mut files = BTreeSet::new();
+    let mut accepted = BTreeSet::new();
+    let mut stmt = db.prepare(
+        "SELECT kind,detail FROM events WHERE kind IN ('request','reject') ORDER BY seq",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let event: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        let file = event["file"].as_str().context("缺少收件文件名")?;
+        ensure!(
+            file.strip_suffix(".txt").is_some_and(identifier) && files.insert(file.to_owned()),
+            "收件名无效或重复"
+        );
+        if row.get::<_, String>(0)? == "reject" {
+            let bytes = crate::desk::rejected_file(&inbox, w, &event)?;
+            ensure!(
+                bytes == backup::read(&restored.join("rejected").join(file))?,
+                "拒绝文件与恢复副本不符"
+            );
+        } else {
+            ensure!(
+                raw(&inbox.join(file))? == raw(&requests.join(file)).context("收件尚未归档")?,
+                "收件与归档不符"
+            );
+            accepted.insert(file.to_owned());
+        }
+    }
+    for (path, expected) in [(inbox, files), (requests, accepted)] {
+        let actual = fs::read_dir(path)?
+            .map(|entry| {
+                entry?
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("收件名无效"))
+            })
+            .collect::<Result<BTreeSet<_>>>()?;
+        ensure!(actual == expected, "存在未处理收件或归档不符");
+    }
+    Ok(())
+}
+
 fn reconcile(base: &Path, new_sha: &str, isolated: Option<&str>) -> Result<Value> {
     let mut windows = json!({});
     let mut calls = BTreeSet::new();
@@ -115,14 +162,6 @@ fn reconcile(base: &Path, new_sha: &str, isolated: Option<&str>) -> Result<Value
                             && j.state.reservations.is_empty()))),
             "窗口有未完成任务或预留 {w}"
         );
-        for item in fs::read_dir(dir.join("inbox"))? {
-            let file = item?;
-            ensure!(
-                raw(&file.path())?
-                    == raw(&dir.join("requests").join(file.file_name())).context("收件尚未归档")?,
-                "收件与归档不符"
-            );
-        }
         for folder in ["backups", "restored"] {
             identity(&base.join(folder).join(w)).context("切换前需备份并恢复所有窗口")?;
         }
@@ -150,6 +189,7 @@ fn reconcile(base: &Path, new_sha: &str, isolated: Option<&str>) -> Result<Value
                 && seal == verified_seal()?,
             "原窗口与备份不同"
         );
+        reconcile_intake(&dir, &base.join("restored").join(w), w)?;
         for ids in manifest["operations"]
             .as_object()
             .context("缺少操作清单")?

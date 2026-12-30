@@ -179,6 +179,8 @@ fn restore_inbox(store: &Store, dir: &Path, pilot: Pilot) -> Result<Inbox> {
         if row.get::<_, String>(0)? == "request" {
             ensure!(row.get::<_, String>(2)? == file, "投递记录不一致");
             recover_request_archive(&dir.join("requests").join(file), &store.window, &event)?;
+        } else if event.get("sha256").is_some() {
+            rejected_file(&dir.join("inbox"), &store.window, &event)?;
         }
     }
     Ok(inbox)
@@ -230,6 +232,49 @@ pub(crate) fn serve_pilot(dir: &Path, window: &str, restart: bool) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejection_proof_binds_original_bytes_and_cause() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let inbox = tmp.path().canonicalize()?;
+        let name = "bad.txt";
+        let path = inbox.join(name);
+        let raw = b"}private_input";
+        fs::write(&path, raw)?;
+        let proof = rejection(name, FileRejection::Format, raw);
+        assert!(!proof.to_string().contains("private_input"));
+        assert_eq!(rejected_file(&inbox, "sample", &proof)?, raw);
+        for invalid in [
+            json!({"file":name}),
+            json!({"file":name,"reason":"format"}),
+            rejection(name, FileRejection::Window, raw),
+            rejection("../bad.txt", FileRejection::Format, raw),
+        ] {
+            assert!(rejected_file(&inbox, "sample", &invalid).is_err());
+        }
+        fs::write(&path, b"}other")?;
+        assert!(rejected_file(&inbox, "sample", &proof).is_err());
+        fs::write(&path, raw)?;
+        fs::hard_link(&path, inbox.join("alias"))?;
+        assert!(rejected_file(&inbox, "sample", &proof).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn restart_does_not_rebind_a_replaced_rejection() -> Result<()> {
+        let (_tmp, dir, mut store) = sample()?;
+        let path = dir.join("inbox/bad.txt");
+        fs::write(&path, b"}")?;
+        store.commit(
+            "reject",
+            rejection("bad.txt", FileRejection::Format, b"}"),
+            store.book.clone(),
+        )?;
+        drop(store);
+        fs::write(&path, b"}}")?;
+        assert!(start(&dir, "sample", true).is_err());
+        Ok(())
+    }
 
     fn sample() -> Result<(tempfile::TempDir, PathBuf, Store)> {
         let tmp = tempfile::tempdir()?;

@@ -398,6 +398,7 @@ fn build(
     let db = stopped_db(&output.join("queue.sqlite3"))?;
     let status: Value = serde_json::from_slice(&read(&output.join("status.json"))?)?;
     let book = audit(&db, window, Some(&status))?;
+    archive_rejections(&db, dir, output, window, trusted.is_some(), &mut index)?;
     index["seq"] = json!(book.seq);
     let requests = db
         .prepare("SELECT id FROM requests ORDER BY rowid")?
@@ -487,6 +488,33 @@ fn snapshot(dir: &Path, window: &str, output: &Path, fault: bool) -> Result<Valu
         );
     }
     Ok(reply)
+}
+
+// Preserve rejected bytes privately, separate from the accepted request archive.
+// Restore replays the same check against the pinned copy, never the live inbox.
+fn archive_rejections(
+    db: &Connection,
+    dir: &Path,
+    output: &Path,
+    window: &str,
+    restoring: bool,
+    index: &mut Value,
+) -> Result<()> {
+    let source = dir.join(if restoring { "rejected" } else { "inbox" });
+    let mut stmt = db.prepare("SELECT detail FROM events WHERE kind='reject' ORDER BY seq")?;
+    for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+        let event: Value = serde_json::from_str(&row?)?;
+        let file = event["file"].as_str().context("缺少拒绝文件名")?;
+        let bytes = crate::desk::rejected_file(&source, window, &event)?;
+        ensure!(
+            !dir.join("requests").join(file).try_exists()?,
+            "拒绝文件与请求归档冲突"
+        );
+        let path = format!("rejected/{file}");
+        write(&output.join(&path), &bytes)?;
+        index["files"][&path] = event["sha256"].clone();
+    }
+    Ok(())
 }
 
 fn archive_fault_requests(

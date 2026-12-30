@@ -52,7 +52,7 @@
 | 历史数据离线验证 | [#6 跨格式迁移](https://github.com/punxch/superloop/issues/6) · [格式差异、故障记录与回退范围](design/17-pilot-migration.md) |
 | WorkBuddy 权限隔离 | [#7 离线复核](design/18-workbuddy-isolation.md)已完成。[实际进程与控制接口](https://github.com/punxch/superloop/issues/7)证据不足，桌面直连暂缓。 |
 | WorkBuddy 派单与查单 | [#8 离线回放](design/19-workbuddy-orders.md)已完成。[实际桌面新派、换会话查单与回读](https://github.com/punxch/superloop/issues/8)待 #7 通过并获专项授权。 |
-| WorkBuddy 拒绝原因与作者提示 | [#9 源码修复与离线复验](design/20-workbuddy-prompts.md)区分格式和窗口错误，按项和字段说明业务拒绝，保留当前作者提示。[实际桌面显示](https://github.com/punxch/superloop/issues/9)待验。 |
+| WorkBuddy 拒绝原因与作者提示 | [#9 源码修复与离线复验](design/20-workbuddy-prompts.md)已覆盖分类提示、业务拒绝定位、作者提示及拒绝文件单独归档。四类拒绝及重启窗口均完成整窗恢复和实际回退。[实际桌面显示](https://github.com/punxch/superloop/issues/9)待验。 |
 | 工程隔离 | [#10 离线模拟](design/21-project-isolation.md)覆盖五类登记临时工程的 A、B 和故障拒绝。[真实工程试点](https://github.com/punxch/superloop/issues/10)仍需另行授权。 |
 | 正式仓库写回 | [#13 离线演练](design/24-writeback-simulation.md)覆盖独立授权、基线漂移、未提交冲突和补丁撤回。[正式写回](https://github.com/punxch/superloop/issues/13)仍未授权，默认只交付补丁与验收报告。 |
 | 主动通知 | [#11 离线模拟](design/22-notification-simulation.md)验证去重、静默和停止条件。[实际送达](https://github.com/punxch/superloop/issues/11)待另行授权，通知与巡检保持关闭。 |
