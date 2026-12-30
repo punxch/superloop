@@ -52,9 +52,9 @@
 | 暂缓的长期验证 | [#3 H06 单窗连续至少两小时](https://github.com/punxch/superloop/issues/3) · [#4 跨多日运行](https://github.com/punxch/superloop/issues/4)。日常短测仅验证局部行为，不能拼接为长期通过证据。 |
 | 单执行位离线验证 | [#5 并发与隔离](https://github.com/punxch/superloop/issues/5) · [两窗结果与覆盖边界](design/16-pilot-concurrency.md) |
 | 历史数据离线验证 | [#6 跨格式迁移](https://github.com/punxch/superloop/issues/6) · [格式差异、故障记录与回退范围](design/17-pilot-migration.md) |
-| WorkBuddy 权限隔离 | [#7 离线复核](design/18-workbuddy-isolation.md)已完成。[实际进程与控制接口](https://github.com/punxch/superloop/issues/7)证据不足，桌面直连暂缓。 |
+| WorkBuddy 权限隔离 | [#7 离线验证与交接](design/18-workbuddy-isolation.md#当前状态与交接)已覆盖独立收件、重启、并发追加和节点回退。独立历史同时回退仍可能漏检。现有安装位置不满足隔离前提，[实际进程与控制接口](https://github.com/punxch/superloop/issues/7)待专项授权。 |
 | WorkBuddy 派单与查单 | [#8 离线回放](design/19-workbuddy-orders.md)已完成。[实际桌面新派、换会话查单与回读](https://github.com/punxch/superloop/issues/8)待 #7 通过并获专项授权。 |
-| WorkBuddy 拒绝原因与作者提示 | [#9 源码修复与离线复验](design/20-workbuddy-prompts.md)已覆盖分类提示、业务拒绝定位、作者提示及拒绝文件单独归档。四类拒绝及重启窗口均完成整窗恢复和实际回退。[实际桌面显示](https://github.com/punxch/superloop/issues/9)待验。 |
+| WorkBuddy 拒绝原因与作者提示 | [#9 源码修复与离线复验](design/20-workbuddy-prompts.md)已覆盖分类提示、业务拒绝定位、作者提示及拒绝文件单独归档。四类拒绝及重启窗口均完成整窗恢复和实际回退。[实际桌面显示](https://github.com/punxch/superloop/issues/9)待 #7 通过并单独获准。 |
 | 工程隔离 | [#10 离线模拟](design/21-project-isolation.md)覆盖五类登记临时工程的 A、B 和故障拒绝。[真实工程试点](https://github.com/punxch/superloop/issues/10)仍需另行授权。 |
 | 正式仓库写回 | [#13 离线演练](design/24-writeback-simulation.md)覆盖独立授权、基线漂移、未提交冲突和补丁撤回。[正式写回](https://github.com/punxch/superloop/issues/13)仍未授权，默认只交付补丁与验收报告。 |
 | 主动通知 | [#11 离线模拟](design/22-notification-simulation.md)验证去重、静默和停止条件。[实际送达](https://github.com/punxch/superloop/issues/11)待另行授权，通知与巡检保持关闭。 |
@@ -95,9 +95,9 @@
 
 ## 3.25–3.27　工程接入、可靠性与交付
 
-3.25 工程交付、3.26 可靠性和 3.27 试用版均限本地登记样本。独立桌面单列，真实工程入口保持关闭。
+3.25 工程交付、3.26 可靠性和 3.27 试用版均限本地登记样本。桌面权限隔离单列，真实工程入口保持关闭。
 
-1. **独立桌面。** 标准账户无法读写五个私有测试目标。同账户的 WorkBuddy 仍越权。实际独立桌面的主进程和辅助进程权限、控制接口隔离、A 与 B 新派到回读尚无完整证据。禁止接入真实工程。
+1. **日常桌面隔离。** 不切换 macOS 用户，WorkBuddy 保持日常登录。原标准账户探针拒绝读写五个私有测试目标，同账户 WorkBuddy 越权结论保留。优先评估[独立后台服务身份](design/07-contracts.md#日常桌面与后台服务身份)。实际进程树与控制接口隔离、A 与 B 新派到回读和实际提示均缺证。禁止接入真实工程。
 2. **工程交付。** 本地矩阵在原七组上新增多文件 B、数据库 A、Web B。十组均在当前登记下重新验收、应用、复测并撤回。两种固定样例另验。 Bridge 能力探测修复已通过五组慢启动对照。按纯函数、数据库、多模块顺序跑三轮，九笔均完成真实交付，未复现上轮超时。该结论限于登记样本的串行执行。
 3. **中断计量。** 真实撤销实验在终态到达后核准 44,906 token，未交付、未重派。本轮三笔新任务合计 380,886 token，无新增未结算调用。逐笔对账核准三笔历史主控用量。旧写后超时与旧主动中断仍缺作者终态，合计预留 400,000 token。3.24c 另有一笔预留。
 
