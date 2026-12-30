@@ -56,7 +56,8 @@
 | 工程隔离 | [#10 离线模拟](design/21-project-isolation.md)覆盖五类登记临时工程的 A、B 和故障拒绝。[真实工程试点](https://github.com/punxch/superloop/issues/10)仍需另行授权。 |
 | 需另行授权 | [#13 正式仓库写回](https://github.com/punxch/superloop/issues/13) |
 | 主动通知 | [#11 离线模拟](design/22-notification-simulation.md)验证去重、静默和停止条件。[实际送达](https://github.com/punxch/superloop/issues/11)待另行授权，通知与巡检保持关闭。 |
-| 暂缓的能力 | [#12 登录自启](https://github.com/punxch/superloop/issues/12) · [#14 入站 MCP](https://github.com/punxch/superloop/issues/14) · [#15 可选执行器](https://github.com/punxch/superloop/issues/15) |
+| 登录自启 | [#12 离线复验](design/23-login-simulation.md)中，修复版两类故障均能原窗恢复和隔离回退。原包旧窗仍缺证，累计验收超时。[实际登录自启](https://github.com/punxch/superloop/issues/12)继续暂缓，保留手动启动。 |
+| 暂缓的能力 | [#14 入站 MCP](https://github.com/punxch/superloop/issues/14) · [#15 可选执行器](https://github.com/punxch/superloop/issues/15) |
 
 ### 两张架构图如何用于验收
 

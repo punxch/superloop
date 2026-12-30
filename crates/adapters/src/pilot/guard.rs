@@ -4,6 +4,8 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+mod empty;
+
 fn paths(dir: &Path) -> Result<Value> {
     let root = std::env::current_dir()?;
     let volume = volume_identity()?;
@@ -127,13 +129,20 @@ fn fault_record(dir: &Path, w: &str, attempt: u64, pid: u32, pin: &Value) -> Res
             && status["book"]["active"].is_null()
             && status["book"]["seq"] == pin["seq"]
             && pin["window"] == w
-            && exit == json!({"pid":pid,"attempt":attempt,"exit":1,"signal":null})
             && read(&dir.join(format!("owner-{attempt}")))? == pid
             && read(&supervisor)? == pid,
         "未确认异常关闭或监督器退出"
     );
     let idle = File::open(supervisor)?;
     idle.try_lock().context("监督器仍在运行")?;
+    if pin.get("guard_exit").is_some() {
+        empty::verify(dir, w, attempt, pid, &exit, pin)?;
+    } else {
+        ensure!(
+            exit == json!({"pid":pid,"attempt":attempt,"exit":1,"signal":null}),
+            "监督器退出不符"
+        );
+    }
     Ok(json!({"window":w,"seq":pin["seq"],"pin":pin,"exit":exit,
         "binding":sha(&raw(&dir.join("binding.json"))?),
         "queue":sha(&raw(&dir.join("queue.sqlite3"))?),
@@ -152,10 +161,39 @@ pub(super) fn fault(dir: &Path, w: &str, pin: &Value) -> Result<Value> {
     Ok(record)
 }
 
-fn supervise(dir: &Path, w: &str) -> Result<()> {
+fn record_once(path: &Path, value: &Value) -> Result<()> {
+    let parent = path.parent().context("缺少记录目录")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer(tmp.as_file_mut(), value)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(path)?;
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+fn seal_fault(dir: &Path, w: &str, n: u64, pid: u32) -> Result<()> {
+    let backups = home()?.join("backups");
+    identity(&backups)?;
+    let stage = tempfile::tempdir_in(backups)?;
+    let pin = backup::create_fault(dir, w, stage.path()).context("无法确认隔离现场，保持停派")?;
+    let record = fault_record(dir, w, n, pid, &pin)?;
+    record_once(&dir.join("quarantine.json"), &record)
+}
+
+// Only the parent that reaped the workers may carry these observations
+// into the final transition. Never reconstruct them from files on restart.
+fn supervise(dir: &Path, w: &str) -> Result<Option<Vec<Value>>> {
+    let mut exits = Vec::new();
     for n in 0..=2 {
         if n > 0 {
             std::thread::sleep(Duration::from_millis(300 * n));
+        }
+        // Serialize the final stop check and spawn with pilot stop. Never hold
+        // the admin lock across the delay or while waiting for the worker.
+        let gate = admin(&home()?)?;
+        verify_paths(dir, w)?;
+        if n > 0 && empty::stop_requested(dir)? {
+            return Ok(Some(exits));
         }
         let ticket = tempfile::Builder::new()
             .prefix("ticket")
@@ -168,32 +206,24 @@ fn supervise(dir: &Path, w: &str) -> Result<()> {
             .args(["pilot", "--worker", w])
             .stdin(Stdio::piped())
             .spawn()?;
+        drop(gate);
         let sent = writeln!(child.stdin.take().unwrap(), "{args}");
         let exit = child.wait()?;
-        save(
-            &dir.join(format!("exit-{n}.json")),
-            &json!({"pid":child.id(),"attempt":n,"signal":exit.signal(),"exit":exit.code()}),
-        )?;
+        let observed =
+            json!({"pid":child.id(),"attempt":n,"signal":exit.signal(),"exit":exit.code()});
+        record_once(&dir.join(format!("exit-{n}.json")), &observed)?;
+        exits.push(observed);
         sent?;
         if exit.success() && dir.join("closed.json").is_file() {
-            return Ok(());
+            return Ok(None);
         }
         if exit.code() == Some(1) {
-            let backups = home()?.join("backups");
-            identity(&backups)?;
-            let stage = tempfile::tempdir_in(backups)?;
-            let pin =
-                backup::create_fault(dir, w, stage.path()).context("无法确认隔离现场，保持停派")?;
-            let record = fault_record(dir, w, n, child.id(), &pin)?;
-            save(&dir.join("quarantine.json"), &record)?;
+            seal_fault(dir, w, n, child.id())?;
         }
-        ensure!(
-            exit.signal().is_some() && !dir.join("STOP").try_exists()?,
-            "监督器退出异常，停止派发"
-        );
+        ensure!(exit.signal().is_some(), "监督器退出异常，停止派发");
         verify_paths(dir, w)?;
     }
-    bail!("已达到两次重启上限，执行位隔离")
+    Ok(Some(exits))
 }
 
 pub(super) fn start() -> Result<()> {
@@ -233,6 +263,19 @@ pub(super) fn start() -> Result<()> {
     let outcome = supervise(&dir, w);
     let _gate = admin(&base)?;
     ensure!(state.root == identity(&base)? && control(&base)?.owner == state.owner);
+    // Keep stop commands out between sealing the evidence and publishing
+    // Quarantined. A signal exit is never a normal stopped window.
+    let outcome = outcome.and_then(|interrupted| {
+        if let Some(exits) = interrupted {
+            let stopped = empty::stop_requested(&dir)?;
+            empty::close(&dir, w, &exits, stopped)?;
+            if stopped {
+                bail!("退避期间已停止，窗口隔离");
+            }
+            bail!("已达到两次重启上限，执行位隔离");
+        }
+        Ok(())
+    });
     state.phase = if outcome.is_ok() {
         Phase::Stopped
     } else {

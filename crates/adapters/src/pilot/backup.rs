@@ -44,7 +44,7 @@ pub(crate) fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn stopped_db(path: &Path) -> Result<Connection> {
+pub(super) fn stopped_db(path: &Path) -> Result<Connection> {
     for suffix in ["sqlite3-wal", "sqlite3-shm", "sqlite3-journal"] {
         ensure!(
             matches!(path.with_extension(suffix).symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
@@ -459,10 +459,13 @@ fn build(
         ensure!(*expected == index, "备份索引不一致");
     }
     write(&output.join("manifest.json"), &bytes)?;
-    Ok(
-        json!({"window":window,"seq":book.seq,"sha256":hash(&bytes),"receipts":index["receipts"].as_object().unwrap().len(),
-              "reservations":index["reservations"],"unsettled":index["unsettled"]}),
-    )
+    let mut pin = json!({"window":window,"seq":book.seq,"sha256":hash(&bytes),
+        "receipts":index["receipts"].as_object().unwrap().len(),
+        "reservations":index["reservations"],"unsettled":index["unsettled"]});
+    if let Some(proof) = index.get("guard_exit") {
+        pin["guard_exit"] = proof.clone();
+    }
+    Ok(pin)
 }
 
 pub(super) fn create(dir: &Path, window: &str, output: &Path) -> Result<Value> {
@@ -537,10 +540,12 @@ fn archive_fault_requests(
         [],
         |r| r.get(0),
     )?;
-    ensure!(
-        serde_json::from_str::<Value>(&detail)?["clean"] == false,
-        "缺少异常关闭事件"
-    );
+    let detail: Value = serde_json::from_str(&detail)?;
+    ensure!(detail["clean"] == false, "缺少异常关闭事件");
+    if let Some(proof) = detail.get("guard_exit") {
+        ensure!(proof.is_object() && count == 0 && status["book"]["jobs"] == json!({}));
+        index["guard_exit"] = proof.clone();
+    }
     Ok(())
 }
 

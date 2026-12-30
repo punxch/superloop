@@ -20,6 +20,8 @@ Superloop 在本机调度 AI 开发任务。监督器把请求写入 SQLite 队�
 
 [工单 #11 的主动通知模拟](design/22-notification-simulation.md)验证了空队列静默、重复提醒抑制和送达不明时停止提醒。仅使用历史记录和模拟时钟。实际主动通知和后台巡检保持关闭。
 
+[工单 #12 的登录自启模拟](design/23-login-simulation.md)中，本地修复版在退避期间停止或重启次数耗尽后，均能恢复故障窗口并在隔离下只读回退。原包两份旧现场仍缺关闭证据，累计验收超时。默认 +4.2 继续手动启动。
+
 [路线图](ROADMAP.md) · [设计目录](design/README.md) · [术语表](GLOSSARY.md) · [试用指南](packaging/GUIDE.md)
 
 ## 从源码构建

@@ -376,6 +376,59 @@ pub(super) fn select(target: &str) -> Result<Value> {
 mod tests {
     use super::*;
 
+    // The archived drill invokes this one test in each original, pinned
+    // installation. Never activate, rebind, write to its queue or invent a seal.
+    #[test]
+    fn unsealed_empty_window_is_not_a_handover() -> Result<()> {
+        let Some(restored) = std::env::var_os("SUPERLOOP_TEST_RETAINED_WINDOW") else {
+            let temp = tempfile::tempdir()?;
+            let dir = temp.path().canonicalize()?;
+            let mut store = crate::desk::Store::open(&dir.join("queue.sqlite3"), "fixture".into())?;
+            store.commit("open", json!({}), Book::default())?;
+            assert!(backup::audit(&store.db, "fixture", None)?.jobs.is_empty());
+            assert!(backup::audit(&store.db, "fixture", Some(&json!({}))).is_err());
+            return Ok(());
+        };
+        let cwd = std::env::current_dir()?;
+        let var = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../var")
+            .canonicalize()?;
+        ensure!(
+            cwd.ends_with("stand-in/isolated") && cwd.ancestors().nth(3) == Some(var.as_path())
+        );
+        let base = home()?;
+        let ctl = control(&base)?;
+        ensure!(ctl.phase == Phase::Quarantined && ctl.owner == 0);
+        let w = ctl.window.as_deref().context("missing window")?;
+        let original = window(&base, w)?;
+        guard::verify_paths(&original, w)?;
+        let copy = PathBuf::from(restored);
+        ensure!(
+            copy.canonicalize()? == copy
+                && copy.starts_with(&var)
+                && !copy.starts_with(&cwd)
+                && copy.file_name() == Some(std::ffi::OsStr::new(w))
+        );
+        for dir in [&original, &copy] {
+            let view = card(dir, w)?;
+            ensure!(view["open"] == true && !dir.join("quarantine.json").try_exists()?);
+            let db = backup::stopped_db(&dir.join("queue.sqlite3"))?;
+            let book = backup::audit(&db, w, None)?;
+            ensure!(json!(book) == view["book"] && book.jobs.is_empty() && book.launches == 0);
+            let stage = tempfile::tempdir()?;
+            let output = stage.path().canonicalize()?;
+            let error = backup::create_fault(dir, w, &output).unwrap_err();
+            ensure!(error.to_string().contains("窗口状态不一致"));
+        }
+        assert!(
+            reconcile(&base, &ctl.manifest, Some(w))
+                .unwrap_err()
+                .to_string()
+                .contains("窗口有未完成")
+        );
+        Ok(())
+    }
+
     #[test]
     fn handover_accepts_only_the_two_pinned_home_path_migrations() {
         for (path, old, bytes) in [
