@@ -473,11 +473,22 @@ mod tests {
             cwd.ends_with("stand-in/isolated") && cwd.ancestors().nth(3) == Some(var.as_path())
         );
         let base = home()?;
-        let ctl = control(&base)?;
-        ensure!(ctl.phase == Phase::Quarantined && ctl.owner == 0);
+        // This read-only test audits the two retained +4.2 incidents. The live
+        // control() gate intentionally accepts only the running release.
+        let ctl: Control = serde_json::from_slice(&raw(&base.join("control.json"))?)?;
+        let manifest = cwd.join("releases").join(BASELINE).join("manifest.json");
+        ensure!(
+            ctl.version == BASELINE
+                && HISTORY.contains(&(BASELINE, ctl.manifest.as_str()))
+                && ctl.manifest == sha(&raw(&manifest)?)
+                && ctl.root == identity(&base)?
+                && ctl.phase == Phase::Quarantined
+                && ctl.owner == 0
+        );
         let w = ctl.window.as_deref().context("missing window")?;
         let original = window(&base, w)?;
         guard::verify_paths(&original, w)?;
+        ensure!(read(&original.join("binding.json"))?["manifest"] == ctl.manifest);
         let copy = PathBuf::from(restored);
         ensure!(
             copy.canonicalize()? == copy

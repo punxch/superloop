@@ -13,12 +13,13 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from offline_baseline import CURRENT, LEGACY, release
 from history_v2 import digest, inventory, raw, read, readonly
 from login_fixture import Denied, Profile, changed_mode, substitute
 from offline_concurrency import check_lock
 from offline_migration import AREA, check_time, copy_files, save
 from offline_orders import stop_time
-from offline_recovery import NEW, OLD, ROOT, command, install, package, pilot, wait_for
+from offline_recovery import NEW, OLD, ROOT, check_release, command, install, package, pilot, wait_for
 
 
 def expect(reason, fn, *args):
@@ -133,11 +134,11 @@ def checks(profile, deadline):
     print("No windows. Refused asset drift and busy slot. Manual state restored", flush=True)
 
 
-def owner(root, guard, folder, attempt):
+def owner(root, guard, folder, attempt, *, rejected=0):
     status = folder / "status.json"
     record = folder / f"owner-{attempt}"
     wait_for(guard, lambda: record.exists() and status.exists() and read(status)["open"]
-             and read(status)["book"]["seq"] == attempt + 1)
+             and read(status)["book"]["seq"] == attempt + 1 + rejected)
     view = pilot(root, "status", folder.name)
     pid = view["pid"]
     assert view["open"] and view["installation"] == "running" and not view["book"]["jobs"]
@@ -477,7 +478,7 @@ def retained(work, source, deadline):
         folder = root / AREA / "windows" / window
         check_lock(root / "var/phase3-24c/slot", False)
         check_lock(folder / "supervisor.lock", False)
-        assert raw(root / package.BIN) == raw(ROOT / package.BIN)
+        assert digest(raw(root / LEGACY.directory / "superloop")) == LEGACY.binary
         assert read(site / "result.json")["case"] == part
         backup = work / "evidence" / window
         copy = work / "restored" / window
@@ -497,15 +498,13 @@ def retained(work, source, deadline):
 
 def run(work, part, deadline, candidate):
     check_time(deadline)
-    assert NEW == "0.3.27+4.2" and os.geteuid() != 0
-    original = raw(ROOT / AREA / "control.json")
-    default = json.loads(original)
-    assert default["version"] == NEW and default["phase"] == "ready" and not default["owner"] and not default["window"]
+    assert os.geteuid() != 0
+    original = check_release()
     root = work / "stand-in/isolated"
     root.mkdir(parents=True)
     install(root)
     assert raw(root / package.BIN) == raw(ROOT / package.BIN)
-    assert digest(raw(root / package.REL / "manifest.json")) == default["manifest"]
+    assert digest(raw(root / package.REL / "manifest.json")) == release(NEW).manifest
     if candidate:
         # Only replace the executable inside the new private installation.
         binary = root / package.BIN
@@ -532,7 +531,7 @@ def run(work, part, deadline, candidate):
             profile.revoke()
         ctl = read(profile.control)
         assert ctl["owner"] == 0
-        if candidate and part in ("stop-in-delay", "exhausted") and sys.exception() is None:
+        if (candidate or NEW == CURRENT.version) and part in ("stop-in-delay", "exhausted") and sys.exception() is None:
             assert ctl["phase"] == "quarantined"
             verify_repair(profile, ctl, part)
         elif ctl["phase"] == "quarantined":
@@ -567,6 +566,7 @@ if __name__ == "__main__":
     work = Path(tempfile.mkdtemp(prefix="login-repair-" if args.candidate else "offline-login-", dir=ROOT / "var"))
     print("Local evidence:", work.name, flush=True)
     if args.part == "retained":
+        check_release()
         retained(work, args.prior, deadline)
     else:
         run(work, args.part, deadline, args.candidate)

@@ -11,7 +11,8 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from executor_probe import MARK, PRIVATE, access
-from offline_isolation import (AREA, NEW, PROJECTS, ROOT, check_time, digest, inventory, package,
+from offline_recovery import check_release
+from offline_isolation import (AREA, PROJECTS, ROOT, check_time, digest, inventory, package,
                                raw, record, save, scope_for, stop_time)
 
 
@@ -85,9 +86,7 @@ if __name__ == "__main__":
     os.umask(0o077)
     work = Path(tempfile.mkdtemp(prefix="offline-executors-", dir=ROOT / "var"))
     print("Local evidence:", work.name, flush=True)
-    control = raw(ROOT / AREA / "control.json")
-    cfg = json.loads(control)
-    assert cfg["version"] == NEW and cfg["phase"] == "ready" and not cfg["window"] and not cfg["owner"]
+    control = check_release()
     count = denied = 0
     for project in package.PROJECTS:
         for role in ("A", "B"):

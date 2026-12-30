@@ -4,16 +4,16 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from history_v2 import digest, inventory, raw, read
-from offline_isolation import (AREA, NEW, PROJECTS, ROOT, TAG_COMMIT, WORK, baseline,
+from offline_isolation import (AREA, PROJECTS, ROOT, WORK, baseline,
                                check_time, installation, package, pilot, record, scope_for,
                                source_pair, source_state, stage_pair, stop_time)
 from offline_migration import save
+from offline_recovery import check_release
 from writeback_fixture import ACTIONS, Refused, Sample, approved, identity, require, state
 
 
@@ -258,8 +258,7 @@ def run_pair(root, backup, anchor, job, alias, mode, project, deadline):
 
 
 def run(work, deadline, selection):
-    commit = subprocess.check_output(["git", "rev-parse", f"v{NEW}^{{commit}}"], cwd=ROOT, text=True)
-    assert NEW == "0.3.27+4.2" and commit.strip() == TAG_COMMIT
+    check_release()
     window, anchor, _ = source_pair(work)
     with installation(work, {window: anchor}) as root:
         # Import only the package's verified, local fixture checks.

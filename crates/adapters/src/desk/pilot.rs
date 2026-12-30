@@ -74,7 +74,8 @@ fn reopen(path: &Path, window: &str, pilot: Pilot) -> Result<Store> {
     )?;
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;")?;
     ensure!(db.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))? == "ok");
-    let book = crate::pilot::backup::audit(&db, window, None)?;
+    let dir = path.parent().context("缺少窗口目录")?;
+    let book = crate::pilot::backup::audit_live(&db, window, None, dir)?;
     let stamp: String = db.query_row(
         "SELECT detail FROM events WHERE seq=1 AND kind='open'",
         [],
@@ -257,6 +258,42 @@ mod tests {
         fs::write(&path, raw)?;
         fs::hard_link(&path, inbox.join("alias"))?;
         assert!(rejected_file(&inbox, "sample", &proof).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn restart_refuses_incomplete_rejection_history_before_writing() -> Result<()> {
+        for fault in ["unbound", "status", "old-card", "changed-card"] {
+            let tmp = tempfile::tempdir()?;
+            let dir = tmp.path().canonicalize()?;
+            for name in ["inbox", "requests", "cards"] {
+                fs::create_dir(dir.join(name))?;
+            }
+            let (mut store, _) = start(&dir, "sample", false)?;
+            publish(&store, &dir, true)?;
+            for file in ["first.txt", "second.txt"] {
+                fs::write(dir.join("inbox").join(file), b"}")?;
+                let mut event = rejection(file, FileRejection::Format, b"}");
+                if fault == "unbound" && file == "first.txt" {
+                    event.as_object_mut().unwrap().remove("sha256");
+                }
+                store.commit("reject", event, store.book.clone())?;
+                publish(&store, &dir, true)?;
+            }
+            drop(store);
+            let prior = dir.join("cards/0002.md");
+            match fault {
+                "status" => fs::remove_file(dir.join("status.json"))?,
+                "old-card" => fs::remove_file(&prior)?,
+                "changed-card" => fs::write(&prior, b"stale")?,
+                _ => (),
+            }
+            let queue = dir.join("queue.sqlite3");
+            let before = fs::read(&queue)?;
+            assert!(start(&dir, "sample", true).is_err(), "{fault}");
+            assert_eq!(before, fs::read(&queue)?);
+            assert!(!dir.join("cards/0004.md").exists());
+        }
         Ok(())
     }
 

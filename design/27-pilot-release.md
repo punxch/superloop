@@ -39,3 +39,37 @@
 切换未新开业务窗口。[候选包验证](https://github.com/punxch/superloop/issues/9#issuecomment-8231620722)中，+4.3 有 25 窗完成同窗恢复和实际回退，3 个保护反例维持隔离。+4.2 四窗均恢复，三窗完成回退，另一窗因缺少拒绝文件绑定而受阻。原 [#1 双侧未通过](13-pilot-paired.md)、[#9 整合失败](20-workbuddy-prompts.md)和 [#12 累计 2,599 秒超时](23-login-simulation.md)结论保留。实际登录自启未启用，继续暂停上下文压缩。
 
 按 Spec #17 从候选准备起连续计时，授权间隔也计入。至默认安装和历史核对完成，北京时间 02:53:20 至 03:14:09 共 1,249 秒。含后续隐私检查和提交推送的完整用时见 [#9 的脱敏汇总](https://github.com/punxch/superloop/issues/9)。
+
+## 两版离线验收入口
+
+在已登记卷上，以普通用户运行原有的 #10 至 #15 脚本。先按 Spec #17 登记起止时间，把同一个绝对截止时间（Unix 秒）传给所有步骤的 `--deadline`，包括首试、复验和收尾。两版分别指定 `SUPERLOOP_OFFLINE_BASELINE=0.3.27+4.3` 或 `SUPERLOOP_OFFLINE_BASELINE=0.3.27+4.2`。只在各自的新副本中安装，默认安装保持 +4.3 手动就绪。[预检](../tests/pilot/offline_baseline.py)分别校验默认安装和选定版本的标签提交、发行包、清单及文件内容。
+
+- [#10](../tests/pilot/offline_isolation.py) 用选定标签构建离线检查程序。同版的 `build` 结果供 `controls`、`pairs`、`faults` 使用。[#15](../tests/pilot/offline_executors.py) 的 `--pairs` 也要来自同版，另有[权限模拟](../tests/pilot/offline_executor_permissions.py)。
+- [#11](../tests/pilot/offline_notices.py) 沿用原 +4.2 故障样本。[#12](../tests/pilot/offline_login.py) 用 `--part checks`、`lifecycle`、`stop-in-delay` 和 `exhausted` 分开核对发行包。只读复核原两窗时沿用 `--candidate --part retained --prior` 加本机原验收目录名。缺失的关闭证明不得补签。
+- [#13](../tests/pilot/offline_writeback.py) 只在临时副本应用并撤销历史交付。[#14](../tests/pilot/offline_inbound.py) 分别核对 `native`、`transactions`、`permissions`，不启动入站服务。
+
+## 已有拒绝事件时的故障隔离
+
+[#9](https://github.com/punxch/superloop/issues/9) 与 [#12](https://github.com/punxch/superloop/issues/12) 共用[非空窗口演练](../tests/pilot/offline_rejected_fault.py)。明确选择 +4.3，运行 `python3.14 -IBS tests/pilot/offline_rejected_fault.py --deadline "$END_AT"`。脚本只中断本次创建、身份和锁已核对且无业务的子进程。正式包的预期结果是复现受阻，脚本正常退出只表示符合预期。验收须逐窗检查恢复证据和实际选中的版本。
+
+四类文件拒绝后正常停机、拒绝后重启再正常停机及两个空窗故障均可恢复并切换至 0.3.27 只读。已有拒绝事件时，首次退避停止、跨重启继续拒绝再停止、重启耗尽这三种异常退出均保持隔离，**+4.3 故障窗自身恢复和实际回退为 0/3**。历史隔离窗口仍缺少当时的关闭证明。
+
+独立源码实验仅在拒绝原件、任务卡和退出证据齐全时完成 3/3，未合入发行版。`--expect-recovery` 仅用于这样的独立构建。曾实测状态已更新、任务卡尚未归档即中断，该窗继续隔离。待处理收件、原件变化或缺失、请求归档异常、混入控制请求、缺少任务卡这六类反例均须拒绝。保留原失败及超时结论，不用新窗替代旧窗。
+
+### 2026-12-31 源码复验
+
+保留[原包和实验记录](https://github.com/punxch/superloop/issues/9#issuecomment-8232764978)与 [#12 原超时结论](https://github.com/punxch/superloop/issues/12#issuecomment-8227296287)。本轮修改仅在源码中验证，默认安装和原发行包仍为 +4.3。
+
+一次文件拒绝就会增加事件序号并保留收件原件。旧守护进程按空窗检查，要求事件数等于监督器退出次数，还要求收件目录为空。[关闭校验](../crates/adapters/src/pilot/guard/empty.rs)现按打开与重启事件的顺序绑定每次退出。仅接受空窗或原件与拒绝事件逐一对应、无已受理请求、任务和执行记录的窗口。只有亲自回收子进程的守护进程可以生成故障关闭证明。关闭、备份和版本交接都要保留隔离。
+
+[本地事件回放](../crates/adapters/src/pilot/backup.rs)按每个序号当时的状态核实任务卡。仅含拒绝事件时，[重启](../crates/adapters/src/desk/pilot.rs)也要先核对原件绑定、末次状态和归档。缺少原件摘要、缺卡或内容不符时停止，不能用后来生成的任务卡或恢复副本补证。历史只读回放仍沿用原有格式。
+
+先在登记卷上设置 `SUPERLOOP_OFFLINE_BASELINE=0.3.27+4.3`，沿用事先登记的绝对截止时间。对照原包时沿用上面的命令。验证源码时使用以下命令。
+
+```sh
+python3.14 -IBS tests/pilot/offline_rejected_fault.py --deadline "$END_AT" --source
+```
+
+- 单文件最小复现和三个多事件场景，原包均受阻。修复源码四窗均在各自原窗核对两次备份、恢复和回退登记，随后实际切至 0.3.27 只读，核对窗口、任务和原始队列，拒绝重启和重新激活。
+- 原六类反例加上早期任务卡丢失和被改写，八类均拒绝恢复和交接。
+- [归档中断模拟](../tests/pilot/offline_card_archive.py)仅在临时源码副本中插入暂停点。第 5 条状态已写出，临时卡已同步但还未发布。中断后分别停止和允许守护进程尝试重启。修复前第二种情况写出了第 6 条重启事件，等待 15 秒超时后安全收尾。修复后两窗都保持隔离，原队列未变，未补卡、重派、重复计量或签发回执。

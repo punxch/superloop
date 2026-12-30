@@ -10,6 +10,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+from offline_recovery import check_release
 from history_v2 import inventory, raw, read, readonly
 from inbound_fixture import Control, Denied, Registry, Status
 from offline_concurrency import Window, check_lock
@@ -191,8 +192,6 @@ def audit(window, expected, index):
 
 def native(work, deadline):
     default = raw(ROOT / AREA / "control.json")
-    config = json.loads(default)
-    assert config["version"] == NEW and config["phase"] == "ready" and not config["window"] and not config["owner"]
     root = work / "isolated"
     root.mkdir()
     install(root)
@@ -234,8 +233,7 @@ if __name__ == "__main__":
         parser.error("require assertions and registered volume under a non-root user")
     deadline = stop_time(options.deadline)
     os.umask(0o077)
-    commit = subprocess.check_output(["git", "rev-parse", f"v{NEW}^{{commit}}"], cwd=ROOT, text=True)
-    assert NEW == "0.3.27+4.2" and commit.strip() == TAG_COMMIT
+    check_release()
     work = Path(tempfile.mkdtemp(prefix="offline-inbound-", dir=ROOT / "var"))
     print("Local evidence:", work.name, flush=True)
     parts[options.part](work, deadline)

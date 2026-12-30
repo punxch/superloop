@@ -74,6 +74,26 @@ fn rows(db: &Connection, query: &str) -> rusqlite::Result<Vec<Vec<rusqlite::type
 }
 
 pub(crate) fn audit(db: &Connection, window: &str, status: Option<&Value>) -> Result<Book> {
+    replay(db, window, status, None)
+}
+
+// Only live windows have the original sequence of task cards. A restored copy
+// is checked against its pin and must never be used to fill gaps in that sequence.
+pub(crate) fn audit_live(
+    db: &Connection,
+    window: &str,
+    status: Option<&Value>,
+    dir: &Path,
+) -> Result<Book> {
+    replay(db, window, status, Some(dir))
+}
+
+fn replay(
+    db: &Connection,
+    window: &str,
+    status: Option<&Value>,
+    live: Option<&Path>,
+) -> Result<Book> {
     let mut replay = Store::open(Path::new(":memory:"), window.into())?;
     let schema = "SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY name";
     ensure!(
@@ -81,6 +101,17 @@ pub(crate) fn audit(db: &Connection, window: &str, status: Option<&Value>) -> Re
         "队列结构不兼容"
     );
     ensure!(rows(db, "SELECT code FROM window")? == rows(&replay.db, "SELECT code FROM window")?);
+    // A restart must not hide an interrupted publication. Check each card at
+    // its own replay position, before later rejections change the visible list.
+    let rejection_window = match live {
+        Some(dir) if db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE kind='reject')
+             AND NOT EXISTS(SELECT 1 FROM events WHERE kind NOT IN ('open','restart','reject','close'))",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? => Some(dir),
+        _ => None,
+    };
     let mut stmt = db.prepare("SELECT seq,kind,detail,snapshot FROM events ORDER BY seq")?;
     let mut events = stmt.query([])?;
     let mut closed = false;
@@ -141,13 +172,35 @@ pub(crate) fn audit(db: &Connection, window: &str, status: Option<&Value>) -> Re
                 ensure!(json!(f) == json!(replay.book.active));
             }
         }
+        if rejection_window.is_some() && kind == "reject" {
+            // Both the restarting inbox and the closing guard validate the
+            // bound bytes. Old unbound notices are only historical evidence.
+            ensure!(detail.get("sha256").is_some(), "拒绝事件未绑定原件");
+        }
         replay.commit(&kind, detail, snapshot)?;
+        if let Some(dir) = rejection_window {
+            let path = dir.join("cards").join(format!("{seq:04}.md"));
+            ensure!(
+                read(&path)? == crate::desk::pilot_card(&replay, !closed)?.as_bytes(),
+                "拒绝窗口第 {seq} 条任务卡与事件不符"
+            );
+        }
     }
     let book = &replay.book;
     ensure!(
         book.seq > 0 && closed == status.is_some() && book.active.is_none(),
         "窗口状态不一致"
     );
+    if let Some(dir) = rejection_window
+        && !closed
+    {
+        ensure!(
+            super::card(dir, window)?
+                == json!({"window":window,"pid":pid,"open":true,
+                "book":book,"card":crate::desk::pilot_card(&replay, true)?}),
+            "拒绝窗口末次状态与任务卡不符"
+        );
+    }
     ensure!(
         db.query_row("SELECT count(*) FROM attempts", [], |r| r.get::<_, i64>(0))?
             == i64::try_from(book.launches)?

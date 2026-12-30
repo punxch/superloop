@@ -12,12 +12,29 @@ import tarfile
 import tempfile
 from functools import partial
 import time
+from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "packaging")]
-import package
+import package as build_package
+from offline_baseline import preflight, release
 import offline_quarantine as historical
 from offline_quarantine import ROOT, OLD, read, snapshot, wait_for
+
+# Explicit pins permit testing either released archive without rebuilding or
+# changing the default. Unpinned source-only drills keep the local builder.
+package = build_package
+baseline = os.environ.get("SUPERLOOP_OFFLINE_BASELINE")
+selected = release(baseline) if baseline is not None else None
+if selected is not None:
+    package = SimpleNamespace(VERSION=selected.version, REL=selected.directory, BUNDLE=selected.archive,
+                              BIN=selected.directory / "superloop", ASSETS=build_package.ASSETS,
+                              PROJECTS=build_package.PROJECTS)
+
+
+def check_release():
+    return preflight(ROOT, package, build_package.VERSION)
+
 
 NEW = package.VERSION
 command = partial(historical.command, version=NEW)
@@ -31,7 +48,11 @@ def install(root):
     bundle = source / package.BUNDLE
     digest = sha256(bundle.read_bytes()).hexdigest()
     assert Path(str(bundle) + ".sha256").read_text() == f"{digest}  {bundle.name}\n"
-    expected = package.build()
+    if selected is None:
+        expected = package.build()
+    else:
+        assert digest == selected.bundle
+        expected = selected.files(ROOT, package.ASSETS)
     with tarfile.open(bundle) as archive:
         for item in archive:
             assert item.isfile() and item.name == str(Path(item.name))

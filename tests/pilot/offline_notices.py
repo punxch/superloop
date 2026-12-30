@@ -11,12 +11,13 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from history_v2 import digest, inventory, raw, read, readonly
+from offline_baseline import LEGACY
+from history_v2 import digest, raw, read, readonly
 from notice_simulation import Event, Limits, Simulation
 from offline_isolation import installation
 from offline_migration import AREA, check_time, copy_files, save
 from offline_orders import source_pair, stop_time
-from offline_recovery import NEW, ROOT, package, pilot
+from offline_recovery import ROOT, check_release, package, pilot
 from order_card import lookup
 
 
@@ -25,14 +26,15 @@ def sources(work):
     win, anchor, _ = source_pair(work)
     windows = {win: anchor}
     cases = {win: "success"}
+    # These incident fixtures were sealed by +4.2, including when read by +4.3.
     index = read(ROOT / "var/v42742/windows.json")
     for mode in ("control", "A", "B"):
         row, = (r for r in index if r["kind"] == "fault" and r["project"] == "pure" and r["mode"] == mode)
         name, window = row["root"], row["window"]
-        assert re.fullmatch(re.escape(f"offline-{NEW}-pure-{mode}-") + "[a-z0-9_]{8}", name)
+        assert re.fullmatch(re.escape(f"offline-{LEGACY.version}-pure-{mode}-") + "[a-z0-9_]{8}", name)
         assert re.fullmatch("[A-Za-z0-9]{11}", window) and window not in windows
         root = ROOT / "var" / name
-        assert raw(root / package.BIN) == raw(ROOT / package.BIN)
+        assert digest(raw(root / LEGACY.directory / "superloop")) == LEGACY.binary
         area = root / AREA
         live = area / "windows" / window
         marker = read(live / "quarantine.json")
@@ -40,7 +42,7 @@ def sources(work):
         assert marker["window"] == window and marker["pin"] == json.loads(pin)
         assert not marker["pin"]["receipts"] and marker["queue"] == row["queue"]
         assert digest(raw(live / "binding.json")) == marker["binding"]
-        assert read(live / "binding.json")["manifest"] == digest(raw(root / package.REL / "manifest.json"))
+        assert read(live / "binding.json")["manifest"] == digest(raw(root / LEGACY.directory / "manifest.json"))
         dest = work / "source" / window
         dest.mkdir()
         save(dest / "pin.json", pin)
@@ -220,7 +222,7 @@ def simulate(work, feed, question, check_queries):
 
 def drill(work, deadline):
     check_time(deadline)
-    assert NEW == "0.3.27+4.2"
+    check_release()
     windows, cases = sources(work)
     question = paused_question()
     check_time(deadline)

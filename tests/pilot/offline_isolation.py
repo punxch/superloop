@@ -12,10 +12,11 @@ import tarfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+from offline_baseline import release
 from history_v2 import digest, inventory, raw, read, readonly
 from offline_migration import AREA, check_time, copy_files, restore, save
 from offline_orders import reject, source_pair, stop_time
-from offline_recovery import NEW, OLD, ROOT, install, package, pilot
+from offline_recovery import NEW, OLD, ROOT, check_release, install, package, pilot
 
 PROJECTS = Path("tests/phase3-25/projects")
 PROFILES = Path("extensions/phase3-25")
@@ -27,7 +28,7 @@ def record(path, value):
     save(path, json.dumps(value, sort_keys=True, ensure_ascii=False).encode())
 
 
-TAG_COMMIT = "0878cab59d18c5301a5832f1f766ae1ff1b07973"
+TAG_COMMIT = release(NEW).commit
 
 
 def build(work):
@@ -100,10 +101,7 @@ def project_command(root, log, batch=None, *, reject=None):
 
 @contextmanager
 def installation(work, selection=None):
-    control = raw(ROOT / AREA / "control.json")
-    config = json.loads(control)
-    assert config["version"] == NEW and config["phase"] == "ready" and not config["owner"] and not config["window"]
-    assert config["manifest"] == digest(raw(ROOT / package.REL / "manifest.json"))
+    control = check_release()
     root = work / "isolated"
     if selection:
         restore(root, work / "source", selection)
@@ -446,6 +444,7 @@ def main():
     work = Path(tempfile.mkdtemp(prefix="offline-isolation-", dir=ROOT / "var"))
     print("Local evidence:", work.name, flush=True)
     if args.part == "build":
+        check_release()
         build(work)
     else:
         action = {"controls": controls, "pairs": pairs, "faults": faults}[args.part]

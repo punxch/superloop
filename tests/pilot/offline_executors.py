@@ -12,6 +12,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from executor_fixture import variants
+from offline_recovery import check_release
 from offline_isolation import (AREA, COMPONENTS, NEW, OLD, ROOT, TAG_COMMIT, WORK, check_time, digest,
                                inventory, package, raw, read, readonly, record, save, scope_for,
                                stage_pair, stop_time, validate_replay)
@@ -185,9 +186,7 @@ def main():
     deadline = stop_time(args.deadline)
     work = Path(tempfile.mkdtemp(prefix="offline-executors-", dir=ROOT / "var"))
     print("Local evidence:", work.name, flush=True)
-    control = raw(ROOT / AREA / "control.json")
-    cfg = json.loads(control)
-    assert cfg["version"] == NEW and cfg["phase"] == "ready" and not cfg["owner"] and not cfg["window"]
+    control = check_release()
     source = unpack(work)
     cases = collect(source, ROOT / "var" / args.pairs, deadline)
     trial = source / "crates/adapters/src/trial"

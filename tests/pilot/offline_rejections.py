@@ -35,18 +35,30 @@ def card(status, keys):
         assert status["card"].count(f"{key}.txt 文件拒绝，{LABELS[key]}，未登记请求") == 1
 
 
-def interrupt(root, guard, folder, initial):
+def interrupt(root, guard, folder, initial, attempt=0, *, control=False):
     # Restrict the signal to the exact idle child started by this foreground guard.
     view = read(folder / "status.json")
     assert not view["book"]["jobs"] and not view["book"]["launches"]
-    assert not any((folder / "requests").iterdir()) and not any((root / AREA / "deliveries").iterdir())
+    assert not any((root / AREA / "deliveries").iterdir())
+    if control:
+        request, = (folder / "requests").iterdir()
+        assert read(request) == dict(protocol_version=1, window=folder.name, request_id="offline1", session="pilot",
+                                     op=dict(type="control", action="pause", job_id="J001", name=None,
+                                             expected_control_version=1, next=None))
+        assert request.read_bytes() == (folder / "inbox" / request.name).read_bytes()
+    else:
+        assert not any((folder / "requests").iterdir())
     assert guard.poll() is None and os.getpgid(initial) == guard.pid == os.getpgid(guard.pid)
-    assert read(folder / "owner-0") == read(folder / "supervisor.lock") == view["pid"] == initial > 1
+    assert read(folder / f"owner-{attempt}") == read(folder / "supervisor.lock") == view["pid"] == initial > 1
     assert initial != guard.pid and read(root / AREA / "control.json")["owner"] == guard.pid
     check_lock(folder / "supervisor.lock", True)
     os.kill(initial, signal.SIGTERM)
-    wait_for(guard, (folder / "exit-0.json").exists)
-    assert read(folder / "exit-0.json") == dict(pid=initial, attempt=0, exit=None, signal=signal.SIGTERM)
+    exit_path = folder / f"exit-{attempt}.json"
+    if attempt == 2:
+        guard.wait(timeout=15)
+    else:
+        wait_for(guard, exit_path.exists)
+    assert read(exit_path) == dict(pid=initial, attempt=attempt, exit=None, signal=signal.SIGTERM)
 
 
 @contextmanager
