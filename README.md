@@ -22,6 +22,8 @@ Superloop 在本机调度 AI 开发任务。监督器把请求写入 SQLite 队�
 
 [工单 #12 的登录自启模拟](design/23-login-simulation.md)中，本地修复版在退避期间停止或重启次数耗尽后，均能恢复故障窗口并在隔离下只读回退。原包两份旧现场仍缺关闭证据，累计验收超时。默认 +4.2 继续手动启动。
 
+[工单 #13 的写回边界演练](design/24-writeback-simulation.md)在独立 Git 副本中复测并撤回 10 份已验收补丁。正式仓库写回仍未获准。写回、提交、推送、合并与部署分别授权。
+
 [路线图](ROADMAP.md) · [设计目录](design/README.md) · [术语表](GLOSSARY.md) · [试用指南](packaging/GUIDE.md)
 
 ## 从源码构建
