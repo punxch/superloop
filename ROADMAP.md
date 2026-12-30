@@ -55,7 +55,8 @@
 | WorkBuddy 拒绝原因与作者提示 | [#9 源码修复与离线复验](design/20-workbuddy-prompts.md)区分格式和窗口错误，按项和字段说明业务拒绝，保留当前作者提示。[实际桌面显示](https://github.com/punxch/superloop/issues/9)待验。 |
 | 工程隔离 | [#10 离线模拟](design/21-project-isolation.md)覆盖五类登记临时工程的 A、B 和故障拒绝。[真实工程试点](https://github.com/punxch/superloop/issues/10)仍需另行授权。 |
 | 需另行授权 | [#13 正式仓库写回](https://github.com/punxch/superloop/issues/13) |
-| 暂缓的能力 | [#11 主动通知](https://github.com/punxch/superloop/issues/11) · [#12 登录自启](https://github.com/punxch/superloop/issues/12) · [#14 入站 MCP](https://github.com/punxch/superloop/issues/14) · [#15 可选执行器](https://github.com/punxch/superloop/issues/15) |
+| 主动通知 | [#11 离线模拟](design/22-notification-simulation.md)验证去重、静默和停止条件。[实际送达](https://github.com/punxch/superloop/issues/11)待另行授权，通知与巡检保持关闭。 |
+| 暂缓的能力 | [#12 登录自启](https://github.com/punxch/superloop/issues/12) · [#14 入站 MCP](https://github.com/punxch/superloop/issues/14) · [#15 可选执行器](https://github.com/punxch/superloop/issues/15) |
 
 ### 两张架构图如何用于验收
 
@@ -121,6 +122,6 @@
 
 两项均从待办、补测和上线条件中移除。历史报告中相关的“未验证”只描述当时的证据，后续状态统一为“不验证”。不将进程暂停等同整机休眠，不将映像重挂等同 USB 实盘重连，也不承诺这两类事件后的自动恢复。日常运行以 Mac 清醒、T5 正常挂载为前提。保留卷身份与路径检查，发现异常时禁止继续写入。
 
-继续跳过所有通知功能。登录和登录异常由用户自行管理。本轮跳过 WorkBuddy 桌面直连。后续若恢复该项，再用实际桌面验证派单与主动查询。试验阶段继续只使用临时项目，默认手动启动，不注册系统服务，不修改全局配置，不接入正式工程。
+实际主动通知与后台巡检保持关闭。登录和登录异常由用户自行管理。本轮跳过 WorkBuddy 桌面直连。后续若恢复该项，再用实际桌面验证派单与主动查询。试验阶段继续只使用临时项目，默认手动启动，不注册系统服务，不修改全局配置，不接入正式工程。
 
 [原验收计划](design/05-acceptance.md) 的 H06 是两小时、多单、空闲和超时混合场景。3.23 的 30 分钟结果不覆盖该场景。3.27 三批五轮分别运行 71 分 16 秒、69 分 17 秒和 58 分 24 秒，均不替代 H06。+3 与 +4 的交错复测经历多次停机和隔离，也不计入 H06。登录自启和正式仓库写回均不在当前计划内。

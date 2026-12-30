@@ -18,6 +18,8 @@ Superloop 在本机调度 AI 开发任务。监督器把请求写入 SQLite 队�
 
 [工单 #10 的工程隔离模拟](design/21-project-isolation.md)用五类登记临时工程复验 A、B 的 10 组历史交付。补丁均在独立副本复测并撤回。真实工程仍未授权。
 
+[工单 #11 的主动通知模拟](design/22-notification-simulation.md)验证了空队列静默、重复提醒抑制和送达不明时停止提醒。仅使用历史记录和模拟时钟。实际主动通知和后台巡检保持关闭。
+
 [路线图](ROADMAP.md) · [设计目录](design/README.md) · [术语表](GLOSSARY.md) · [试用指南](packaging/GUIDE.md)
 
 ## 从源码构建
