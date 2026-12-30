@@ -12,6 +12,8 @@
 
 ## Agent skills
 
+本项目的文档、资料和工单统一按 Matt Pocock 工作流维护，停用 PSTACK。先查已有工单和[设计目录](design/README.md)，补充原记录，避免维护两份待办。原始账本、运行日志和本机配置留在本地，只发布脱敏结论。
+
 ### Issue tracker
 
 Superloop 的工单和规格使用 GitHub Issues，见 `docs/agents/issue-tracker.md`。

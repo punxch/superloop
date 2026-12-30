@@ -6,7 +6,7 @@ Superloop 在本机调度 AI 开发任务。监督器把请求写入 SQLite 队�
 
 [作者写入修复与五轮复测](design/12-pilot-writer-recovery.md)中，修订版交付 52/52，基线交付 52/53。完整的 25 对 B 任务合计节省 19.28% token，耗时缩短 9.80%。基线有一次无改动失败，原窗口仍隔离。修订版能只读核对失败用量，不能据此补发回执或重开窗口。
 
-[设计目录](design/README.md) · [路线图](ROADMAP.md) · [试用指南](packaging/GUIDE.md)
+[当前工单 #1](https://github.com/punxch/superloop/issues/1) · [路线图](ROADMAP.md) · [设计目录](design/README.md) · [术语表](GLOSSARY.md) · [试用指南](packaging/GUIDE.md)
 
 ## 从源码构建
 
@@ -72,5 +72,7 @@ pilot_root=$(python3.14 -IBS packaging/package.py)
 | [tests](tests/) | 试用版固定样本、依赖锁和[分段用量与配对复核](tests/pilot/)。 |
 | [packaging](packaging/) | [资源清单](packaging/assets.txt)、打包程序和试用指南。 |
 | [design](design/README.md) | 当前设计、两张架构图、接口契约、迁移记录与早期方案。 |
+| [docs/adr](docs/adr/) | 已确认的架构决策及其取舍。 |
+| [docs/agents](docs/agents/) | [GitHub Issues](https://github.com/punxch/superloop/issues) 的使用约定、分诊标签和领域文档规则。 |
 
 本机的 `archive/`、`desk/`、`releases/`、`var/`、`target/` 和分阶段试验工具不随 Git 分发。保留本机历史证据和运行区，避免用清理命令删除它们。

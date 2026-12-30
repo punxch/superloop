@@ -28,8 +28,19 @@
 
 ### TODO　保留可靠性约束，暂停进一步压缩
 
-1. [ ] 后续只在原五类临时工程观察跨时段首试。分开记录作者工具失败、无改动与超时。沿用无新增未结算、无错误授权和回执、两侧全部窗口可恢复回退的条件。不得用重跑覆盖首试。
-2. [ ] 原 +3 定界超时仍缺终态，保留 80,000。更早三笔保留 600,000。只在获得可唯一关联的可信终态后复核。禁止估算冲销和重复计入补充用量。
+验收清单和进展统一在 [GitHub Issues](https://github.com/punxch/superloop/issues) 维护。这里保留范围和对应工单，建单不改变授权。
+
+1. [#1　跨时段验证 +4.1](https://github.com/punxch/superloop/issues/1)。以 `v0.3.27+3` 为基线，在五类临时工程交错运行 A、B 配对。核对首试可靠性、失败计量和双侧整窗备份、恢复与回退，评估是否采用 +4.1。重跑不得覆盖首试。暂不继续压缩上下文，恢复条件另见 [#16](https://github.com/punxch/superloop/issues/16)。
+2. [#2　历史调用对账](https://github.com/punxch/superloop/issues/2)。原 +3 定界超时仍缺终态，保留 80,000。更早三笔保留 600,000。只在获得可唯一关联的可信终态后复核。禁止估算冲销和重复计入补充用量。
+
+### 其他工单
+
+| 范围 | 跟踪项 |
+|---|---|
+| 未排期的可靠性验证 | [#3 H06 连续两小时](https://github.com/punxch/superloop/issues/3) · [#4 多日运行](https://github.com/punxch/superloop/issues/4) · [#5 并发与隔离](https://github.com/punxch/superloop/issues/5) · [#6 跨格式迁移](https://github.com/punxch/superloop/issues/6) |
+| 暂缓的 WorkBuddy 桌面验证 | [#7 权限隔离](https://github.com/punxch/superloop/issues/7) · [#8 A/B 派单与查单](https://github.com/punxch/superloop/issues/8) · [#9 拒绝原因和作者提示](https://github.com/punxch/superloop/issues/9) |
+| 需另行授权 | [#10 真实工程隔离试点](https://github.com/punxch/superloop/issues/10) · [#13 正式仓库写回](https://github.com/punxch/superloop/issues/13) |
+| 暂缓的能力 | [#11 主动通知](https://github.com/punxch/superloop/issues/11) · [#12 登录自启](https://github.com/punxch/superloop/issues/12) · [#14 入站 MCP](https://github.com/punxch/superloop/issues/14) · [#15 可选执行器](https://github.com/punxch/superloop/issues/15) |
 
 ### 两张架构图如何用于验收
 
