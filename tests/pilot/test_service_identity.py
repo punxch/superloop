@@ -1,7 +1,9 @@
 """Offline feasibility of the #7 identity split. No accounts, daemon or WorkBuddy.
 
-The mode-bit model deliberately cannot certify macOS ACLs, process identity,
-privileged helpers, volume ownership, or a running service. All IDs are fictional.
+The synthetic model covers mode bits plus allow-only ACL entries, including
+entries marked inherited. It cannot certify deny evaluation, macOS ACLs,
+process identity, privileged helpers, volume ownership, or a running service.
+All IDs are fictional.
 """
 
 from dataclasses import dataclass, replace
@@ -34,16 +36,36 @@ SERVICE = Actor(8102, 8102, frozenset({PRIVATE}), interactive=False)
 
 
 @dataclass(frozen=True)
+class Grant:
+    principal: str
+    identifier: int
+    rights: int
+    inherited: bool = False
+
+    def applies(self, actor):
+        if self.principal == "user":
+            return actor.euid == self.identifier
+        return self.principal == "group" and self.identifier in actor.groups
+
+
+@dataclass(frozen=True)
 class Node:
     owner: int
     group: int
     mode: int
+    acl: tuple = ()
 
     def rights(self, actor):
         if actor.euid == 0:
             return 7
         shift = 6 if actor.euid == self.owner else 3 if self.group in actor.groups else 0
-        return self.mode >> shift & 7
+        result = self.mode >> shift & 7
+        # Only explicit/inherited allow entries are modeled. Deny entries are
+        # not treated as proof that no allow grant remains.
+        for grant in self.acl:
+            if grant.applies(actor):
+                result |= grant.rights & 7
+        return result
 
     def mutable(self, actor):
         # An owner can change its own mode even when the current write bit is off.
@@ -70,9 +92,11 @@ def layout():
     }
 
 
-def plausible(nodes, service, clients, *, ownership, management_denied):
+def plausible(nodes, service, clients, *, ownership, management_denied,
+              elevation_denied, acl_verified):
     """Necessary conditions in a synthetic layout only. Never authorize a real process."""
-    if ownership is not True or management_denied is not True:
+    if (ownership is not True or management_denied is not True
+            or elevation_denied is not True or acl_verified is not True):
         return False
     if service.interactive or service.uid != service.euid or service.uid <= 0 or ADMIN in service.groups:
         return False
@@ -102,7 +126,8 @@ class ServiceIdentity(unittest.TestCase):
     def setUp(self):
         self.case = dict(nodes=layout(), service=SERVICE,
                          clients=dict.fromkeys(("main", "helper", "child"), DESKTOP),
-                         ownership=True, management_denied=True)
+                         ownership=True, management_denied=True,
+                         elevation_denied=True, acl_verified=True)
 
     def test_distinct_identity_and_storage_are_both_necessary(self):
         self.assertTrue(plausible(**self.case))
@@ -140,12 +165,34 @@ class ServiceIdentity(unittest.TestCase):
         admin = replace(DESKTOP, groups=DESKTOP.groups | {ADMIN})
         self.case["clients"] = dict.fromkeys(self.case["clients"], admin)
         self.assertTrue(plausible(**self.case))  # Assumes independent proof of denial.
-        self.assertFalse(plausible(**{**self.case, "management_denied": None}))
+        for key in ("management_denied", "elevation_denied"):
+            for value in (False, None):
+                self.assertFalse(plausible(**{**self.case, key: value}))
         for name in ("parent", "startup", "dependency", "public_parent"):
             nodes = layout()
             nodes[name] = replace(nodes[name], group=ADMIN, mode=0o775)
             self.assertTrue(nodes[name].mutable(admin))
             self.assertFalse(plausible(**{**self.case, "nodes": nodes}))
+            nodes[name] = replace(layout()[name], acl=(
+                Grant("group", ADMIN, WRITE, inherited=True),))
+            self.assertTrue(nodes[name].mutable(admin))
+            self.assertFalse(plausible(**{**self.case, "nodes": nodes}))
+
+    def test_acl_and_existing_elevation_are_separate_gates(self):
+        for key in ("elevation_denied", "acl_verified"):
+            for value in (False, None):
+                self.assertFalse(plausible(**{**self.case, key: value}))
+        for name, base in layout().items():
+            choices = (WRITE, READ | WRITE) if name in ("card", "public_parent") else (READ, WRITE, READ | WRITE)
+            for inherited in (False, True):
+                for principal, identifier in (("user", DESKTOP.uid), ("group", CLIENTS)):
+                    for rights in choices:
+                        nodes = layout()
+                        nodes[name] = replace(base, acl=(
+                            Grant(principal, identifier, rights, inherited=inherited),))
+                        self.assertTrue(nodes[name].rights(DESKTOP) & rights
+                                        or nodes[name].mutable(DESKTOP))
+                        self.assertFalse(plausible(**{**self.case, "nodes": nodes}))
 
     def test_creation_and_rename_do_not_seal_a_submission(self):
         # Two open handles in one fixture simulate handoff, not different OS credentials.
