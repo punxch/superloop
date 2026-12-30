@@ -5,7 +5,9 @@
 /archive/
 /MANIFEST.json
 /.archify/
-/.codegraph/
+
+# 忽略根目录和子项目的 CodeGraph 本地索引、日志及进程文件。
+.codegraph/
 
 /tests/phase*/
 !/tests/phase3-24c/
