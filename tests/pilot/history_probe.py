@@ -94,6 +94,7 @@ def validate_chain(rows, registration, handovers, *, strict_certs=True):
     else:
         cert_names = set()
     expected = set()
+    certs = {}
     for index in range(1, len(rows)):
         previous, current = rows[index - 1], rows[index]
         if not successor(previous, current):
@@ -126,14 +127,19 @@ def validate_chain(rows, registration, handovers, *, strict_certs=True):
                 or replacement["generation"] != current["generation"]
                 or replacement["node"] == active["node"]):
             raise Conflict
+        certs[current["sequence"]] = cert
         active = replacement
         active_digest = binding_digest(active)
     if strict_certs and cert_names != expected:
         raise Invalid
     prefixes = []
     digest = sha256()
+    digest.update(encode(registration))
     for row in rows:
         digest.update(encode(row))
+        cert = certs.get(row["sequence"])
+        if cert is not None:
+            digest.update(encode(cert))
         prefixes.append(digest.hexdigest())
     return dict(rows=rows, prefixes=prefixes, active=active,
                 active_digest=active_digest, held=rows[-1]["held"])

@@ -20,14 +20,19 @@ sys.path.insert(0, str(HERE))
 from offline_baseline import CURRENT
 from offline_peer import check_reply, inventory, record
 from offline_recovery import ROOT, check_release, selected
+from history_probe import validate_chain
 from peer_probe import append_file, encode, successor, valid
 
 
-def chain_prefixes(rows):
+def chain_prefixes(rows, initial_binding, certs):
     digest = sha256()
+    digest.update(encode(initial_binding))
     prefixes = []
     for row in rows:
         digest.update(encode(row))
+        cert = certs.get(row["sequence"])
+        if cert is not None:
+            digest.update(encode(cert))
         prefixes.append(digest.hexdigest())
     return prefixes
 
@@ -105,7 +110,9 @@ class Coordinator:
         append_file(site / "node/binding.json", encode(binding))
         for name in ("node/history", "independent/history", "client/history"):
             append_file(site / name / "1", encode(row))
-        state = dict(installation=installation, rows=[row], prefixes=chain_prefixes([row]),
+        state = dict(installation=installation, rows=[row],
+                     prefixes=chain_prefixes([row], binding, {}),
+                     initial_binding=binding, certs={},
                      binding=binding, digest=binding_digest(binding), held=False,
                      active_site=site, pending={}, retired=set())
         self.states[installation] = state
@@ -206,6 +213,7 @@ class Coordinator:
             if deliver:
                 append_file(next_site / "client/history" / str(new["sequence"]), encode(new))
             append_file(next_site / "handovers" / str(new["sequence"]), encode(cert))
+            state["certs"][new["sequence"]] = cert
             state["retired"].add(state["digest"])
             state["binding"] = next_binding
             state["digest"] = next_digest
@@ -215,7 +223,8 @@ class Coordinator:
             self.isolate(installation, active=True)
             return "invalid"
         state["rows"].append(new)
-        state["prefixes"] = chain_prefixes(state["rows"])
+        state["prefixes"] = chain_prefixes(state["rows"], state["initial_binding"],
+                                           state["certs"])
         state["held"] = state["held"] or new["held"]
         return "appended"
 
@@ -1011,12 +1020,110 @@ class Harness:
         assert inventory(past) == before
         self.count(g, "item/simultaneous-rollback")
 
+    def group5(self):
+        g = "5-continuity"
+        coord = self.coord
+        installation, site_a, _, binding_a = coord.enroll("g5")
+        self.commit_next(coord, installation, "g5-a2")
+        old_a = self.clone_site(site_a, "g5-old-a")
+        site_b, binding_b, row_b = self.handover_direct(coord, installation, "g5-b")
+        self.commit_next(coord, installation, "g5-b2")
+        old_b = self.clone_site(site_b, "g5-old-b")
+        site_c, binding_c, row_c = self.handover_direct(coord, installation, "g5-c")
+        self.commit_next(coord, installation, "g5-c2")
+        old_c = self.clone_site(site_c, "g5-old-c")
+        site_d, binding_d, _ = self.handover_direct(coord, installation, "g5-d")
+        self.commit_next(coord, installation, "g5-d2")
+        rows = list(coord.states[installation]["rows"])
+        backup = self.new_case("g5-backup")
+        self.copy_process(g, site_d, backup)
+        restored = self.new_case("g5-restored")
+        self.copy_process(g, backup, restored)
+        assert tree_bytes(restored) == tree_bytes(site_d)
+        self.check(coord, installation, restored, group=g, expect="current", expect_held=False)
+        self.count(g, "item/abcd-backup-restore")
+
+        skip_inst, skip_site, _, _ = coord.enroll("g5-skip")
+        skip_head = coord.states[skip_inst]["rows"][-1]
+        before = inventory(skip_site)
+        result, = self.run_workers(coord, g, [dict(
+            site=skip_site, old=skip_head,
+            new=record(skip_inst, 3, "g5-skip", generation=1))])
+        assert result["decision"] == "conflict", result
+        assert inventory(skip_site) == before
+        self.count(g, "item/no-skip-successor")
+
+        for label, old_site, old_binding, tail in (
+                ("a", old_a, binding_a, rows[1]),
+                ("b", old_b, binding_b, rows[3]),
+                ("c", old_c, binding_c, rows[5])):
+            self.check(coord, installation, old_site, group=g, expect="stale", expect_held=False)
+            assert not coord.is_held(installation)
+            self.check(coord, installation, old_site, group=g, expect="stale", expect_held=True)
+            self.check(coord, installation, site_d, group=g, expect="current", expect_held=False)
+            before = inventory(site_d)
+            result, = self.run_workers(coord, g, [dict(
+                site=old_site, old=tail,
+                new=record(installation, tail["sequence"] + 1,
+                           "g5-replay-" + label, generation=tail["generation"]))])
+            assert result["decision"] == "revoked", result
+            assert inventory(site_d) == before
+            self.count(g, "item/replay-old-" + label)
+
+        self.commit_next(coord, installation, "g5-d3")
+        rows = list(coord.states[installation]["rows"])
+        self.check(coord, installation, site_d, group=g, expect="current", expect_held=False)
+        self.count(g, "item/new-node-writes")
+
+        handovers = {}
+        for item in (site_d / "handovers").iterdir():
+            if item.is_file():
+                handovers[int(item.name)] = json.loads(item.read_bytes())
+        replaced = dict(installation=installation, generation=binding_b["generation"],
+                        node=secrets.token_hex(16), token=secrets.token_hex(32))
+        handovers[row_b["sequence"]] = dict(handovers[row_b["sequence"]], new_binding=replaced)
+        handovers[row_c["sequence"]] = dict(
+            handovers[row_c["sequence"]], previous_node=replaced["node"],
+            previous_binding=binding_digest(replaced))
+        variant = self.variant(site_d, "g5-replaced-b", rows, handovers=handovers)
+        for name in ("node", "independent", "client"):
+            for seq in range(1, len(rows) + 1):
+                assert ((variant / name / "history" / str(seq)).read_bytes()
+                        == (site_d / name / "history" / str(seq)).read_bytes())
+        assert (variant / "node/binding.json").read_bytes() == (site_d / "node/binding.json").read_bytes()
+        registration = json.loads((variant / "registration.json").read_bytes())
+        local = validate_chain(rows, registration, variant / "handovers")
+        assert local["active_digest"] == binding_digest(binding_d)
+        self.check(coord, installation, variant, group=g, expect="conflict", expect_held=False)
+        self.check(coord, installation, variant, group=g, expect="conflict", expect_held=True)
+        self.blocked(coord, g, installation, variant, rows[-1], "replaced-b")
+        assert coord.is_held(installation)
+        self.check(coord, installation, site_d, group=g, expect="current", expect_held=True)
+        self.blocked(coord, g, installation, site_d, rows[-1], "current-isolated")
+        latest = self.new_case("g5-latest-restored")
+        self.copy_process(g, site_d, latest)
+        self.check(coord, installation, latest, group=g, expect="current", expect_held=True)
+        self.blocked(coord, g, installation, latest, rows[-1], "restore-isolated")
+        self.count(g, "item/replaced-b-isolated")
+
+        lost = Coordinator(self, "g5-lost")
+        self.check(lost, installation, latest, group=g, expect="unknown", expect_held=False)
+        before = inventory(latest)
+        result, = self.run_workers(lost, g, [dict(
+            site=latest, old=rows[-1],
+            new=record(installation, rows[-1]["sequence"] + 1, "g5-lost-write",
+                       generation=rows[-1]["generation"]))])
+        assert result["decision"] == "no-evidence", result
+        assert inventory(latest) == before
+        self.count(g, "item/lost-coordinator-readonly")
+
     def run(self):
         self.coord = Coordinator(self, "main")
         self.group1()
         self.group2()
         self.group3()
         self.group4()
+        self.group5()
         for group in sorted(self.groups):
             print(group, dict(sorted(self.groups[group].items())), flush=True)
         print("Finished", self.serial, "checks and", dict(sorted(self.counts.items())), flush=True)
