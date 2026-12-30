@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 pub(super) const OLD: &str = "0.3.27";
 const OLD_SHA: &str = "677053a22d78fbb3040a76b5c97c0dce70e4c09ef5d1e458e38404735d4e6f4f";
 
-const HISTORY: [(&str, &str); 4] = [
+const HISTORY: [(&str, &str); 5] = [
     (
         "0.3.27+1",
         "ce989ad8fb93f23e1e9dfaee1321bc3394c9afe4632ffc1ccbf20deafc735721",
@@ -21,17 +21,65 @@ const HISTORY: [(&str, &str); 4] = [
         "0.3.27+4",
         "71a5296c1e711a0c311fddef680b2ec38150738684620f5060c6ebbc66b563d7",
     ),
+    (
+        "0.3.27+4.1",
+        "cd6be83e759f3b28e76b46a2ffeb34713c2e058ddf7133c047b9861af0af851f",
+    ),
 ];
+
+// The original archives predate removal of private, absolute home paths.
+// Only these exact old/new pairs are compatible for read-only handover.
+fn relocated_asset(file: &str, previous: &Value, current: &str) -> bool {
+    let (old, new) = match file {
+        "extensions/phase3-24c/codex_actor.py" => (
+            "06001c6612fc63f1b212039b0431e87a45a1ef557343e03dded857ecb99dfd74",
+            "8874b18c5296411fd28f922bce26be01720834be6640285347de2d1c5f22c561",
+        ),
+        "extensions/phase3-25/integration.py" => (
+            "85452bbfa067d89c26f4ce758bb63e66c99bd42533730c843b1aad8b00ce57f7",
+            "5298b350bc06d8ed910faafbd805836a153d71529cd78bf40b87d127d91ecf2e",
+        ),
+        _ => return false,
+    };
+    previous == old && current == new
+}
+
+fn verify_archive(version: &str) -> Result<()> {
+    let digest = match version {
+        OLD => "6841855b6ef08f0a22489ada0bdc7e3de2daa3d45375823dbfd548849bcba7b6",
+        "0.3.27+1" => "75bc76649fa40d4c5a91af80698aa885f32004b38755a49b1f44ac755a587057",
+        "0.3.27+2" => "92b92c503908aebbd6aed71b82a12e12222df5dd58348212a08b107d408590f5",
+        "0.3.27+3" => "0fd5bfc58f68e57c00f56922491b7200374777df3085b3f2ca67f51a4f1ddd52",
+        "0.3.27+4" => "e93e2e5982b6c219829c9cb4b648d2e07e4a56a340c9b33f65949c26618f2f79",
+        "0.3.27+4.1" => "4f2a483dc55300a27c381b8a0f80d931f3a72c04bc48791182b78aa136e82abe",
+        _ => bail!("未知历史包"),
+    };
+    let archive = Path::new("releases").join(format!("superloop-{version}-macos-arm64.tar.gz"));
+    ensure!(
+        sha(&raw(&archive).context("共用脚本已迁移，缺少原发行包")?) == digest,
+        "旧版压缩包不符 {version}"
+    );
+    Ok(())
+}
 
 fn previous_build(version: &str, expected: &str) -> Result<()> {
     let bytes = raw(&Path::new("releases").join(version).join("manifest.json"))?;
     ensure!(sha(&bytes) == expected, "旧版清单不符 {version}");
     let manifest: Value = serde_json::from_slice(&bytes)?;
+    let mut relocated = false;
     for (file, digest) in manifest["files"].as_object().context("旧版缺少清单")? {
+        let current = sha(&raw(Path::new(file))?);
+        if current == *digest {
+            continue;
+        }
         ensure!(
-            sha(&raw(Path::new(file))?) == *digest,
+            relocated_asset(file, digest, &current),
             "旧版文件变化 {version} {file}"
         );
+        relocated = true;
+    }
+    if relocated {
+        verify_archive(version)?;
     }
     Ok(())
 }
@@ -327,6 +375,28 @@ pub(super) fn select(target: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handover_accepts_only_the_two_pinned_home_path_migrations() {
+        for (path, old, bytes) in [
+            (
+                "extensions/phase3-24c/codex_actor.py",
+                "06001c6612fc63f1b212039b0431e87a45a1ef557343e03dded857ecb99dfd74",
+                include_bytes!("../../../../extensions/phase3-24c/codex_actor.py").as_slice(),
+            ),
+            (
+                "extensions/phase3-25/integration.py",
+                "85452bbfa067d89c26f4ce758bb63e66c99bd42533730c843b1aad8b00ce57f7",
+                include_bytes!("../../../../extensions/phase3-25/integration.py").as_slice(),
+            ),
+        ] {
+            let new = sha(bytes);
+            assert!(relocated_asset(path, &json!(old), &new));
+            assert!(!relocated_asset(path, &json!(null), &new));
+            assert!(!relocated_asset(path, &json!(old), &sha(b"changed")));
+            assert!(!relocated_asset("other", &json!(old), &new));
+        }
+    }
 
     #[test]
     fn each_historical_build_requires_its_complete_rollback_record() -> Result<()> {

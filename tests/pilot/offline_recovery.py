@@ -1,4 +1,4 @@
-"""Regression for the local build. Each case gets its own disposable installation."""
+"""Regression for the packaged build. Each case gets its own disposable installation."""
 from contextlib import closing
 from hashlib import sha256
 import fcntl
@@ -8,38 +8,69 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
+from functools import partial
 import time
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "packaging")]
 import package
-from offline_quarantine import (ROOT, OLD, NEW, command, exercise, install, pilot,
-                                read, snapshot, wait_for)
+import offline_quarantine as historical
+from offline_quarantine import ROOT, OLD, read, snapshot, wait_for
+
+NEW = package.VERSION
+command = partial(historical.command, version=NEW)
+exercise = partial(historical.exercise, version=NEW)
+pilot = partial(historical.pilot, version=NEW)
+
+
+def install(root):
+    """Extract the actual archive, then add the pinned read-only rollback binary."""
+    source = Path(os.environ.get("SUPERLOOP_PACKAGE_ROOT", ROOT))
+    bundle = source / package.BUNDLE
+    digest = sha256(bundle.read_bytes()).hexdigest()
+    assert Path(str(bundle) + ".sha256").read_text() == f"{digest}  {bundle.name}\n"
+    expected = package.build()
+    with tarfile.open(bundle) as archive:
+        for item in archive:
+            assert item.isfile() and item.name == str(Path(item.name))
+            path = Path(item.name)
+            assert (root / path).resolve().is_relative_to(root)
+            assert archive.extractfile(item).read() == expected.pop(path)
+            archive.extract(item, root, filter="data")
+    assert not expected
+    original = ROOT / "releases" / f"superloop-{OLD}-macos-arm64.tar.gz"
+    assert sha256(original.read_bytes()).hexdigest() == historical.BUNDLES[OLD]
+    (root / "releases" / original.name).write_bytes(original.read_bytes())
+    with tarfile.open(original) as archive:
+        for item in archive:
+            assert item.isfile() and (root / item.name).resolve().is_relative_to(root)
+            if item.name.startswith(f"releases/{OLD}/"):
+                archive.extract(item, root, filter="data")
+    doctor = pilot(root, "doctor")
+    assert doctor["version"] == NEW and doctor["verified"] and doctor["A"]
+    assert not doctor["real_projects"] and not doctor["desktop"]
+    assert doctor["manifest"] == sha256((root / package.REL / "manifest.json").read_bytes()).hexdigest()
 
 
 def setup(writer=None, missing=False, *, project="pure", replay=None):
     assert (project == "multi") == (replay is not None)
-    prefix = "offline-direct-" if project == "pure" else f"offline-project-{project}-{writer}-"
+    prefix = f"offline-{NEW}-{project}-{writer or 'control'}-"
     root = Path(tempfile.mkdtemp(prefix=prefix, dir=ROOT / "var"))
     print("Local evidence:", root.name, flush=True)
     install(root)
-    # Keep the assets common to both published versions byte-identical.
     manifest = root / package.REL / "manifest.json"
     index = read(manifest)
-    binary = ROOT / "target/release/superloop"
+    files = {}
     if replay is not None:
         binary, seed_first = replay
         seed_first(root)
-    files = {package.BIN: binary.read_bytes()}
-    additions = [Path("extensions/pilot") / name for name in ("direct.py", "direct_writer.py")]
-    for key in additions:
-        assert key in package.ASSETS and not (root / key).exists()
-        files[key] = (ROOT / key).read_bytes()
+        files[package.BIN] = binary.read_bytes()
     if writer:
         assert writer in ("A", "B")
         # Refuse an old local binary that could bypass the A replacement.
-        assert b"extensions/pilot/direct.py" in files[package.BIN]
+        assert b"extensions/pilot/direct.py" in (root / package.BIN).read_bytes()
         (root / "offline-only").touch()
         if missing:
             (root / "missing-end").touch()
@@ -56,11 +87,11 @@ def setup(writer=None, missing=False, *, project="pure", replay=None):
             stub.parent.mkdir(parents=True, exist_ok=True)
             stub.touch(exist_ok=False)
     for name, content in files.items():
-        assert name in additions or str(name) in index["files"]
+        assert str(name) in index["files"]
         (root / name).write_bytes(content)
         index["files"][str(name)] = sha256(content).hexdigest()
-    manifest.write_text(json.dumps(index, sort_keys=True))
-    (root / package.BIN).chmod(0o755)
+    if files:
+        manifest.write_text(json.dumps(index, sort_keys=True))
     pilot(root, "activate", NEW)
     return root
 
@@ -301,6 +332,16 @@ def main():
     pin = pilot(root, "backup", healthy)
     assert pilot(root, "restore", healthy) == pin
     assert pilot(root, "rollback", healthy)["phase"] == "rolled_back"
+    # A renamed or altered historical archive must block even a clean handover.
+    original = root / "releases" / f"superloop-{OLD}-macos-arm64.tar.gz"
+    saved = original.with_suffix(".offline")
+    original.rename(saved)
+    try:
+        assert "缺少原发行包" in pilot(root, "switch", OLD, reject=True)
+        original.write_bytes(b"invalid")
+        assert "旧版压缩包不符" in pilot(root, "switch", OLD, reject=True)
+    finally:
+        saved.replace(original)
     assert pilot(root, "switch", OLD)["selected"]["version"] == OLD
     assert pilot(root, "status", healthy, version=OLD)["book"] == before
     assert pilot(root, "switch", NEW)["selected"]["phase"] == "ready"

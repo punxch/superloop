@@ -69,20 +69,20 @@ def wait_for(process, predicate):
     raise TimeoutError("pilot control request")
 
 
-def exercise(root, fault):
+def exercise(root, fault, *, version=NEW):
     area = root / "var/phase3-27"
     with (root / "guard.log").open("a") as log:
-        guard = subprocess.Popen(command(root, "start"), cwd=root, stdout=subprocess.PIPE,
+        guard = subprocess.Popen(command(root, "start", version=version), cwd=root, stdout=subprocess.PIPE,
                                  text=True, stdin=subprocess.DEVNULL, stderr=log)
         opening = json.loads(guard.stdout.readline())
         w = opening["window"]
         folder = area / "windows" / w
         status = folder / "status.json"
         try:
-            assert opening["guard"] == guard.pid and opening["version"] == NEW
+            assert opening["guard"] == guard.pid and opening["version"] == version
             wait_for(guard, lambda: status.exists() and read(status)["open"])
             # The job does not exist. The queue records a reply without creating work.
-            pilot(root, "control", w, "offline1", "J001", "1", "pause")
+            pilot(root, "control", w, "offline1", "J001", "1", "pause", version=version)
             wait_for(guard, lambda: read(status)["book"]["seq"] == 2)
             assert not read(status)["book"]["jobs"]
             if fault:
@@ -96,14 +96,14 @@ def exercise(root, fault):
                     saved.rename(inbox)
                 assert inbox.stat().st_ino == inode
             else:
-                pilot(root, "stop", w)
+                pilot(root, "stop", w, version=version)
                 assert guard.wait(timeout=20) == 0
         finally:
             if guard.poll() is None:
-                pilot(root, "stop", w)
+                pilot(root, "stop", w, version=version)
                 guard.wait(timeout=20)
             guard.stdout.close()
-    state = pilot(root, "status", w)
+    state = pilot(root, "status", w, version=version)
     assert not state["open"] and state["installation"] == ("quarantined" if fault else "stopped")
     assert not state["book"]["active"] and not state["book"]["jobs"]
     assert read(area / "control.json")["owner"] == 0

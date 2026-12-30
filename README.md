@@ -2,9 +2,9 @@
 
 Superloop 在本机调度 AI 开发任务。监督器把请求写入 SQLite 队列，限制可写文件和用量，独立验收候选副本，交付补丁和报告。
 
-**五类登记临时工程有条件采用 `0.3.27+4.1` 作为试用基线。** 默认安装保持 0.3.27 只读回退，`v0.3.27+3` 保留作历史对照。原 +4 不采用。内置 `units` 样本沿用原有范围。手动启动，一次执行一个步骤。继续暂停上下文压缩，跳过 WorkBuddy 桌面直连，不开放真实工程。
+**默认安装为 [`v0.3.27+4.2`](design/15-pilot-release.md)，已就绪，未启动派单。** 仅限五类登记临时工程和已有内置样本。0.3.27 保留作只读回退，`v0.3.27+3` 保留作历史对照。原 +4 不采用。手动启动，一次执行一个步骤。继续暂停上下文压缩，跳过 WorkBuddy 桌面直连，不开放真实工程。
 
-[两时段配对验收](design/13-pilot-paired.md)中，+4.1 首试交付 10/10，两个正常窗口均可恢复回退。+3 的 Web B 无改动，原双侧验收未通过。[离线复核](design/14-pilot-quarantine.md)保留了 +4.1 原包隔离后无法恢复的记录。修复构建可在核对异常关闭证据后恢复同一窗口并退至首版只读查询，隔离继续有效。试用限独立安装和可丢弃的工程副本，隔离后停止派发并保留现场。
+[两时段配对验收](design/13-pilot-paired.md)中，+4.1 首试交付 10/10，两个正常窗口均可恢复回退。+3 的 Web B 无改动，原双侧验收未通过。[离线复核](design/14-pilot-quarantine.md)保留了 +4.1 原包隔离后无法恢复的记录。+4.2 可在核对异常关闭证据后恢复同一窗口并退至首版只读查询，隔离继续有效。试用限独立安装和可丢弃的工程副本，隔离后停止派发并保留现场。
 
 [当前工单 #2](https://github.com/punxch/superloop/issues/2) · [路线图](ROADMAP.md) · [设计目录](design/README.md) · [术语表](GLOSSARY.md) · [试用指南](packaging/GUIDE.md)
 
@@ -40,14 +40,14 @@ git hook run pre-commit
 
 ## 打包与诊断
 
-在登记的 Apple 芯片 Mac 上使用 Python 3.14。以下命令只在 `var/` 下新建候选版目录并诊断，不激活、不派单。保留原安装和队列。
+在登记的 Apple 芯片 Mac 上使用 Python 3.14。以下命令只在 `var/` 下新建独立试用目录并诊断，不激活、不派单。保留原安装和队列。
 
 将下方的 `示例卷` 换成已登记的外置卷名。每个运行试用程序的终端都要设置 `SUPERLOOP_VOLUME`，只填卷名。未设置或挂载位置不符时，卷检查失败。
 
 ```sh
 export SUPERLOOP_VOLUME='示例卷'
 pilot_root=$(python3.14 -IBS packaging/package.py)
-(cd "$pilot_root" && ./releases/0.3.27+4.1/superloop pilot doctor)
+(cd "$pilot_root" && ./releases/0.3.27+4.2/superloop pilot doctor)
 ```
 
 试用程序核对安装路径、文件摘要、指定外置卷的挂载位置和本机工具路径。A 依赖 Codex CLI。B 还需要支持 `--system-prompt` 的 CodeBuddy CLI、Node、Bridge 和 Agent Rack。登录凭据、第三方工具和旧版安装均由本机提供。新解包目录缺少 B 的桥接依赖时，诊断会列出缺项。**实际派单会消耗模型额度。** 激活、派单、取件和回退见[操作指南](packaging/GUIDE.md)。

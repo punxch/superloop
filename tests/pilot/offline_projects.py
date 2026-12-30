@@ -75,7 +75,8 @@ def original_first(pin_path, mode):
     seed = dict(batch=batch, mode=mode, first=first)
 
     def copy_into(root):
-        release = root / "releases/0.3.27+4.1/manifest.json"
+        release = area.parents[1] / "releases/0.3.27+4.1/manifest.json"
+        assert sha256(release.read_bytes()).hexdigest() == "cd6be83e759f3b28e76b46a2ffeb34713c2e058ddf7133c047b9861af0af851f"
         assert read(area / "windows" / w / "binding.json")["manifest"] == sha256(release.read_bytes()).hexdigest()
         for key, data in files.items():
             dest = root / "var/phase3-24c" / run / key
