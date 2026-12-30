@@ -8,6 +8,8 @@ Superloop 在本机调度 AI 开发任务。监督器把请求写入 SQLite 队�
 
 [工单 #5 的单执行位验证](design/16-pilot-concurrency.md)覆盖两个客户端并发收件、重复请求和取消交错。多任务并行写入仍关闭。[工单 #2](https://github.com/punxch/superloop/issues/2) 保留四笔历史预留，等待可信终态。
 
+[工单 #6 的离线迁移验证](design/17-pilot-migration.md)覆盖 20 个停机窗口。试验格式 2 只供历史查询，发行版继续使用格式 1。回退从原备份恢复。
+
 [路线图](ROADMAP.md) · [设计目录](design/README.md) · [术语表](GLOSSARY.md) · [试用指南](packaging/GUIDE.md)
 
 ## 从源码构建
