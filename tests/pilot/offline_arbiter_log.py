@@ -412,6 +412,42 @@ def forked_backup(harness, g):
     harness.count(g, "item/forked-backup-both-isolated")
 
 
+def joint_rollback(harness, g):
+    base = DurableArbiter(harness, "log-rollback")
+    installation, site, _, _ = base.enroll("log-rollback")
+    row2 = commit(harness, base, g, installation, "log-rollback-2")
+    backup_store = clone_store(harness, base.store, "log-rollback-store2")
+    backup_site = harness.clone_site(site, "log-rollback-site2")
+    row3 = commit(harness, base, g, installation, "log-rollback-3")
+    row4 = commit(harness, base, g, installation, "log-rollback-4")
+    restored_store = clone_store(harness, backup_store, "log-rollback-restored")
+    restored_site = harness.clone_site(backup_site, "log-rollback-restored-site")
+    restored = DurableArbiter(harness, "log-rollback-restored", restored_store)
+    restored.states[installation]["active_site"] = restored_site
+    harness.check(restored, installation, restored_site, group=g,
+                  expect="current", expect_held=False)
+    alt3 = record(installation, 3, "log-rollback-alt-3", generation=1)
+    result, = harness.run_workers(restored, g, [dict(site=restored_site, old=row2, new=alt3)])
+    assert result["decision"] == "appended", result
+    again = DurableArbiter(harness, "log-rollback-again", restored_store)
+    harness.check(again, installation, restored_site, group=g,
+                  expect="current", expect_held=False)
+    assert not again.is_held(installation)
+    harness.check(again, installation, site, group=g, expect="conflict", expect_held=False)
+    assert again.is_held(installation)
+    harness.check(again, installation, restored_site, group=g,
+                  expect="current", expect_held=True)
+    assert harness.blocked(again, g, installation, restored_site, alt3,
+                           "rollback-restored") == "held"
+    harness.check(base, installation, site, group=g, expect="current", expect_held=False)
+    harness.check(base, installation, restored_site, group=g,
+                  expect="conflict", expect_held=False)
+    assert base.is_held(installation)
+    assert harness.blocked(base, g, installation, site, row4,
+                           "rollback-base") == "held"
+    harness.count(g, "item/joint-rollback-undetected-until-meet")
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--deadline", type=int, required=True)
@@ -448,6 +484,7 @@ def main():
         backup_and_stale(harness, "5-backup-stale")
         multi_generation(harness, "6-multi-generation")
         forked_backup(harness, "7-forked-backup")
+        joint_rollback(harness, "8-joint-rollback")
         for group in sorted(harness.groups):
             print(group, dict(sorted(harness.groups[group].items())), flush=True)
         print("Finished", harness.serial, "checks and",
