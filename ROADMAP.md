@@ -28,16 +28,19 @@
 
 ### TODO　保留可靠性约束，暂停进一步压缩
 
-验收清单和进展统一在 [GitHub Issues](https://github.com/punxch/superloop/issues) 维护。这里保留范围和对应工单，建单不改变授权。
+验收清单和进展统一在 [GitHub Issues](https://github.com/punxch/superloop/issues) 维护。按[共用验收 Spec #17](https://github.com/punxch/superloop/issues/17)，每张工单的一次日常验收累计活动时长不超过 **30 分钟**，涵盖准备、等待、失败处理、对账、恢复回退和汇总。仅扣除预先登记且两侧完全停机、没有验收工作的时段间隔。拆批、换窗口或重跑均不重置预算。能离线完成的检查不新增开发模型调用。建单不改变授权。
 
-1. [#1　跨时段验证 +4.1](https://github.com/punxch/superloop/issues/1)。以 `v0.3.27+3` 为基线，在五类临时工程交错运行 A、B 配对。核对首试可靠性、失败计量和双侧整窗备份、恢复与回退，评估是否采用 +4.1。重跑不得覆盖首试。暂不继续压缩上下文，恢复条件另见 [#16](https://github.com/punxch/superloop/issues/16)。
+1. [#1　跨时段验证 +4.1](https://github.com/punxch/superloop/issues/1)。以 `v0.3.27+3` 为基线，新旧版 A、B 交错配对。第一时段多文件和 Web 共 8 项，第二时段纯函数、多模块和数据库共 12 项。合计 **20 项、10 对，验收用量不超过 180 万 token**。核对首试、失败计量和双侧整窗备份、恢复与回退，给出采用建议。每类只覆盖一组，不能推断长期稳定。暂停进一步压缩上下文，恢复条件另见 [#16](https://github.com/punxch/superloop/issues/16)。
 2. [#2　历史调用对账](https://github.com/punxch/superloop/issues/2)。原 +3 定界超时仍缺终态，保留 80,000。更早三笔保留 600,000。只在获得可唯一关联的可信终态后复核。禁止估算冲销和重复计入补充用量。
+
+时间或用量不足时停止新派，完成安全收尾并如实计量。超限、必检缺项或新增未结算均不通过。重跑不能覆盖首试。其他需要真实调用的工单须另定并获准使用专项预算。
 
 ### 其他工单
 
 | 范围 | 跟踪项 |
 |---|---|
-| 未排期的可靠性验证 | [#3 H06 连续两小时](https://github.com/punxch/superloop/issues/3) · [#4 多日运行](https://github.com/punxch/superloop/issues/4) · [#5 并发与隔离](https://github.com/punxch/superloop/issues/5) · [#6 跨格式迁移](https://github.com/punxch/superloop/issues/6) |
+| 暂缓的长期验证 | [#3 H06 单窗连续至少两小时](https://github.com/punxch/superloop/issues/3) · [#4 跨多日运行](https://github.com/punxch/superloop/issues/4)。日常短测仅验证局部行为，不能拼接为长期通过证据。 |
+| 未排期的可靠性验证 | [#5 并发与隔离](https://github.com/punxch/superloop/issues/5) · [#6 跨格式迁移](https://github.com/punxch/superloop/issues/6) |
 | 暂缓的 WorkBuddy 桌面验证 | [#7 权限隔离](https://github.com/punxch/superloop/issues/7) · [#8 A/B 派单与查单](https://github.com/punxch/superloop/issues/8) · [#9 拒绝原因和作者提示](https://github.com/punxch/superloop/issues/9) |
 | 需另行授权 | [#10 真实工程隔离试点](https://github.com/punxch/superloop/issues/10) · [#13 正式仓库写回](https://github.com/punxch/superloop/issues/13) |
 | 暂缓的能力 | [#11 主动通知](https://github.com/punxch/superloop/issues/11) · [#12 登录自启](https://github.com/punxch/superloop/issues/12) · [#14 入站 MCP](https://github.com/punxch/superloop/issues/14) · [#15 可选执行器](https://github.com/punxch/superloop/issues/15) |

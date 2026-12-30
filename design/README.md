@@ -6,6 +6,8 @@
 
 按 Matt Pocock 工作流维护。[GitHub Issues](https://github.com/punxch/superloop/issues) 记录规格、验收清单和进展，[路线图](../ROADMAP.md) 说明当前范围并索引工单。设计说明、架构图和脱敏复测报告保留在本目录。已确认的术语写入[术语表](../GLOSSARY.md)，重要架构取舍按[领域文档约定](../docs/agents/domain.md)单独记录。
 
+日常验收的计时、用量和停止条件见[共用验收 Spec #17](https://github.com/punxch/superloop/issues/17)。[工单 #1](https://github.com/punxch/superloop/issues/1) 使用两个时段共 20 项的清单。下方历次五轮报告保留原样本数和统计口径。
+
 - [ADR-0001　核心只做可重放的决策](../docs/adr/0001-replayable-core.md)
 - [ADR-0002　两种开发模式共用独立验收](../docs/adr/0002-independent-acceptance.md)
 - [ADR-0003　失败用量与成功交付分别判定](../docs/adr/0003-failure-accounting.md)
