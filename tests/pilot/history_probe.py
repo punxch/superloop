@@ -305,6 +305,36 @@ def worker():
                     old=config["old"], new=config["new"])
     if config.get("next_binding") is not None:
         proposal["next_binding"] = config["next_binding"]
+    prefix_digest = ""
+    try:
+        if registration["generation"] != 1:
+            raise Invalid
+        histories = {}
+        for name in ("node", "independent", "client"):
+            histories[name] = read_history(cwd / name / "history")
+        rows = histories["node"]
+        if histories["independent"] != rows or histories["client"] != rows:
+            raise Invalid
+        chains = {}
+        for name, chain_rows in histories.items():
+            chains[name] = validate_chain(chain_rows, registration, cwd / "handovers",
+                                          strict_certs=True)
+        if (binding != chains["node"]["active"]
+                or binding_digest(binding) != chains["node"]["active_digest"]):
+            raise Invalid
+        if any(info["active"] != chains["node"]["active"]
+               or info["prefixes"] != chains["node"]["prefixes"]
+               or info["held"] for info in chains.values()):
+            raise Invalid
+        old = proposal["old"]
+        seq = old["sequence"]
+        # Require the head sequence to reject shorter old values that hide a suffix.
+        if type(seq) is not int or seq != len(rows) or rows[-1] != old:
+            raise Invalid
+        prefix_digest = chains["node"]["prefixes"][-1]
+    except (Invalid, Conflict, OSError, ValueError, KeyError, TypeError, IndexError):
+        prefix_digest = ""
+    proposal["prefix_digest"] = prefix_digest
     sys.stdout.buffer.write(encode(proposal))
     sys.stdout.buffer.flush()
     line = sys.stdin.buffer.readline()
