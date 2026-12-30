@@ -90,22 +90,56 @@ impl Request {
     }
 }
 
+/// Locations are one-based. Never include a submitted name, text or field value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "field", rename_all = "snake_case")]
+pub enum InvalidField {
+    Name,
+    Text,
+    Steps,
+    Limit { step: usize },
+    Delay { step: usize },
+    Challenge { step: usize },
+}
+
 impl Order {
-    pub fn valid(&self) -> bool {
-        !self.name.trim().is_empty()
-            && self.name.chars().count() <= 24
-            && self
+    pub fn invalid_fields(&self) -> Vec<InvalidField> {
+        let mut errors = Vec::new();
+        if self.name.trim().is_empty()
+            || self.name.chars().count() > 24
+            || !self
                 .name
                 .chars()
                 .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
-            && !self.text.trim().is_empty()
-            && self.text.len() <= 800
-            && !self.text.chars().any(char::is_control)
-            && (1..=4).contains(&self.steps.len())
-            && self.steps.iter().all(|s| {
-                (3..=99).contains(&s.limit)
-                    && s.delay <= 180
-                    && (!s.challenge || self.mode == Mode::A)
-            })
+        {
+            errors.push(InvalidField::Name);
+        }
+        if self.text.trim().is_empty()
+            || self.text.len() > 800
+            || self.text.chars().any(char::is_control)
+        {
+            errors.push(InvalidField::Text);
+        }
+        if !(1..=4).contains(&self.steps.len()) {
+            errors.push(InvalidField::Steps);
+            return errors;
+        }
+        for (i, spec) in self.steps.iter().enumerate() {
+            let step = i + 1;
+            if !(3..=99).contains(&spec.limit) {
+                errors.push(InvalidField::Limit { step });
+            }
+            if spec.delay > 180 {
+                errors.push(InvalidField::Delay { step });
+            }
+            if spec.challenge && self.mode != Mode::A {
+                errors.push(InvalidField::Challenge { step });
+            }
+        }
+        errors
+    }
+
+    pub fn valid(&self) -> bool {
+        self.invalid_fields().is_empty()
     }
 }

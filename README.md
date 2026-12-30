@@ -14,6 +14,8 @@ Superloop 在本机调度 AI 开发任务。监督器把请求写入 SQLite 队�
 
 [工单 #8 的 A、B 派单与查单回放](design/19-workbuddy-orders.md)核对了受理、交付和隔离待复核三种结果。实际桌面新派与换会话查单仍待验证。
 
+[工单 #9 的提示修复](design/20-workbuddy-prompts.md)在源码中区分格式错误与窗口无效，整批拒绝时标明出错项、步骤和字段。已离线复验，尚未更新发行包或验证实际桌面显示。
+
 [路线图](ROADMAP.md) · [设计目录](design/README.md) · [术语表](GLOSSARY.md) · [试用指南](packaging/GUIDE.md)
 
 ## 从源码构建

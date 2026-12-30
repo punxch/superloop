@@ -230,8 +230,7 @@ impl Store {
             let r: Reply = serde_json::from_str(&body)?;
             writeln!(
                 &mut s,
-                "{id} {} {} {} · {file}",
-                r.result,
+                "{id} {r} {} {} · {file}",
                 r.jobs.join(","),
                 r.version.map_or_else(String::new, |v| format!("v{v}"))
             )?;
@@ -242,9 +241,20 @@ impl Store {
         let mut rows = rejected.query([])?;
         while let Some(row) = rows.next()? {
             let detail: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
+            // Historical events did not record the cause. Preserve their exact
+            // card bytes for read-only restore and audit.
+            let reason = match detail.get("reason") {
+                None => "格式或窗口无效",
+                Some(code) => match serde_json::from_value(code.clone())? {
+                    FileRejection::Format => "格式错误",
+                    FileRejection::Window => "窗口无效",
+                    FileRejection::Protocol => "协议版本或标识无效",
+                    FileRejection::Policy => "试用入口不允许该请求",
+                },
+            };
             writeln!(
                 &mut s,
-                "事件 {} · {} 文件拒绝，格式或窗口无效，未登记请求",
+                "事件 {} · {} 文件拒绝，{reason}，未登记请求",
                 row.get::<_, i64>(0)?,
                 field(&detail, "file")?
             )?;

@@ -256,6 +256,15 @@ mod tests {
         let (_tmp, dir, mut store) = sample()?;
         fs::write(dir.join("inbox/bad.txt"), "bad")?;
         store.commit("reject", json!({"file":"bad.txt"}), store.book.clone())?;
+        for reason in ["format", "window", "protocol", "policy"] {
+            let file = format!("{reason}.txt");
+            fs::write(dir.join("inbox").join(&file), "private_input")?;
+            store.commit(
+                "reject",
+                json!({"file":file,"reason":reason}),
+                store.book.clone(),
+            )?;
+        }
         drop(store);
         let (mut store, mut inbox) = start(&dir, "sample", true)?;
         let request: Request = serde_json::from_slice(&fs::read(dir.join("requests/one.txt"))?)?;
@@ -271,6 +280,30 @@ mod tests {
         assert_eq!(status["book"]["ready"], json!(["J001"]));
         assert!(field(&status, "card")?.contains("3.27"));
         assert!(field(&status, "card")?.contains("不会自动执行"));
+        let card = field(&status, "card")?;
+        assert!(!card.contains("private_input"));
+        for (name, label) in [
+            ("bad", "格式或窗口无效"),
+            ("format", "格式错误"),
+            ("window", "窗口无效"),
+            ("protocol", "协议版本或标识无效"),
+            ("policy", "试用入口不允许该请求"),
+        ] {
+            assert_eq!(
+                card.matches(&format!("{name}.txt 文件拒绝，{label}，未登记请求"))
+                    .count(),
+                1
+            );
+        }
+        store.commit(
+            "close",
+            json!({"clean":true,"held":store.book.ready}),
+            store.book.clone(),
+        )?;
+        publish(&store, &dir, false)?;
+        let closed: Value = serde_json::from_slice(&fs::read(dir.join("status.json"))?)?;
+        let replayed = crate::pilot::backup::audit(&store.db, "sample", Some(&closed))?;
+        assert_eq!(json!(replayed), closed["book"]);
         drop(store);
         assert!(start(&dir, "sample", true).is_err());
         Ok(())

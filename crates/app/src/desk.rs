@@ -2,7 +2,7 @@ use Fact::*;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
-use superloop_contracts::desk::{Action, Control, Order, Step};
+use superloop_contracts::desk::{Action, Control, InvalidField, Order, Step};
 use superloop_core::{
     Command, Decision, Effect, Fact, Input, Kind, Mode, Phase, State, Verdict, decide,
 };
@@ -55,6 +55,52 @@ pub struct Reply {
     pub jobs: Vec<String>,
     pub version: Option<u64>,
     pub receipt: Option<String>,
+    // Absent on old replies. A duplicate request must not be judged again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub batch_errors: Vec<BatchError>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BatchError {
+    Size,
+    Capacity,
+    Item {
+        item: usize,
+        #[serde(flatten)]
+        field: InvalidField,
+    },
+}
+
+impl std::fmt::Display for BatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (item, field) = match self {
+            Self::Size => return f.write_str("items 应包含 1 至 8 项"),
+            Self::Capacity => return f.write_str("加入整批后将超过窗口上限 32 项"),
+            Self::Item { item, field } => (item, field),
+        };
+        write!(f, "第 {item} 项")?;
+        match field {
+            InvalidField::Name => f.write_str("的 name 应为 1 至 24 个字母、数字、连字符或下划线"),
+            InvalidField::Text => f.write_str("的 text 须非空白、不含控制字符且不超过 800 字节"),
+            InvalidField::Steps => f.write_str("的 steps 应包含 1 至 4 步"),
+            InvalidField::Limit { step } => write!(f, "第 {step} 步的 limit 应为 3 至 99"),
+            InvalidField::Delay { step } => write!(f, "第 {step} 步的 delay 不能超过 180"),
+            InvalidField::Challenge { step } => {
+                write!(f, "第 {step} 步的 challenge 仅可在 A 模式启用")
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for Reply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.result)?;
+        for error in &self.batch_errors {
+            write!(f, "（{error}）")?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -80,6 +126,7 @@ impl Reply {
             jobs: vec![],
             version: None,
             receipt: None,
+            batch_errors: Vec::new(),
         }
     }
 }
@@ -302,6 +349,7 @@ impl Book {
                 version: Some(j.state.control),
                 jobs: ids.clone(),
                 receipt: j.receipt.clone(),
+                batch_errors: Vec::new(),
             };
             self.parents(ready);
             return reply;
@@ -318,12 +366,23 @@ impl Book {
                 reply.jobs.push(self.insert(order.clone(), None));
             }
             Action::Batch { items } => {
-                if items.is_empty()
-                    || items.len() > 8
-                    || items.len() + self.jobs.len() > 32
-                    || !items.iter().all(Order::valid)
-                {
-                    return Reply::empty("整批拒绝");
+                if !(1..=8).contains(&items.len()) {
+                    reply.batch_errors.push(BatchError::Size);
+                } else if self.jobs.len() + items.len() > 32 {
+                    reply.batch_errors.push(BatchError::Capacity);
+                } else {
+                    for (index, order) in items.iter().enumerate() {
+                        for field in order.invalid_fields() {
+                            reply.batch_errors.push(BatchError::Item {
+                                item: index + 1,
+                                field,
+                            });
+                        }
+                    }
+                }
+                if !reply.batch_errors.is_empty() {
+                    reply.result = "整批拒绝".into();
+                    return reply;
                 }
                 for item in items {
                     reply.jobs.push(self.insert(item.clone(), None));

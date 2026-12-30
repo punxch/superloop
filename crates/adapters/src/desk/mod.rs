@@ -120,6 +120,17 @@ fn valid_file(p: &Path) -> Result<Vec<u8>> {
     ensure!(bytes.len() as u64 == info.len());
     Ok(bytes)
 }
+// A reject event is public by file name only. Never persist parser messages,
+// untrusted identifiers or fragments of the input as its reason.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FileRejection {
+    Format,
+    Window,
+    Protocol,
+    Policy,
+}
+
 #[derive(Default)]
 struct Inbox {
     seen: HashSet<String>,
@@ -178,16 +189,24 @@ impl Inbox {
             {
                 break;
             }
-            let delivery = serde_json::from_slice::<Request>(&raw);
-            let request = match delivery {
-                Ok(r) if r.valid(&store.window) && (self.pilot.is_none() || pilot::allowed(&r)) => {
-                    r
-                }
+            let delivery = match serde_json::from_slice::<Request>(&raw) {
                 Err(ref e) if e.is_eof() && previous.0.elapsed() < Duration::from_secs(5) => {
                     continue;
                 }
-                _ => {
-                    store.commit("reject", json!({"file": file}), store.book.clone())?;
+                Err(_) => Err(FileRejection::Format),
+                Ok(r) if r.window != store.window => Err(FileRejection::Window),
+                Ok(r) if !r.valid(&store.window) => Err(FileRejection::Protocol),
+                Ok(r) if self.pilot.is_some() && !pilot::allowed(&r) => Err(FileRejection::Policy),
+                Ok(r) => Ok(r),
+            };
+            let request = match delivery {
+                Ok(r) => r,
+                Err(reason) => {
+                    store.commit(
+                        "reject",
+                        json!({"file": file, "reason":reason}),
+                        store.book.clone(),
+                    )?;
                     self.pending.remove(&file);
                     self.seen.insert(file);
                     publish_card(store)?;
@@ -204,7 +223,7 @@ impl Inbox {
             } else {
                 File::create_new(archive)?.write_all(&raw)?;
             }
-            eprintln!("{} {id} {}", store.book.seq, reply.result);
+            eprintln!("{} {id} {reply}", store.book.seq);
             publish_card(store)?;
         }
         Ok(())

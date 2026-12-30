@@ -3,6 +3,8 @@ use store::Store;
 use superloop_app::desk::Reply;
 use superloop_core::Mode;
 
+mod prompts;
+
 struct Lab {
     s: Store,
     tools: Ready,
@@ -10,9 +12,13 @@ struct Lab {
 }
 
 fn new() -> Lab {
+    new_with_window("window")
+}
+
+fn new_with_window(window: &str) -> Lab {
     let dir = tempfile::tempdir().unwrap();
     Lab {
-        s: Store::open(&dir.path().join("queue.sqlite3"), "window".into()).unwrap(),
+        s: Store::open(&dir.path().join("queue.sqlite3"), window.into()).unwrap(),
         tools: Ready {
             a: true,
             b: true,
@@ -464,7 +470,10 @@ fn archive() -> PathBuf {
 #[test]
 #[ignore = "requires local phase3-24d archive"]
 fn malformed_desktop_batches_have_a_visible_rejection_without_request_identity() -> Result<()> {
-    let mut l = new();
+    // Match the original window so a stale-window refusal cannot hide a parser regression.
+    let export: Value = serde_json::from_slice(&fs::read(archive().join("queue.json"))?)?;
+    let window = field(&export["window"][0], "code")?;
+    let mut l = new_with_window(window);
     let mut inbox = Inbox::default();
     let dir = l._dir.path();
     let path = archive().join("malformed");
@@ -475,13 +484,18 @@ fn malformed_desktop_batches_have_a_visible_rejection_without_request_identity()
     }
     for _ in 0..2 {
         inbox.scan(&mut l.s, &path, dir, |s| {
-            fs::write(dir.join("QUEUE.md"), s.view(true)?)?;
+            fs::write(dir.join("QUEUE.md"), prompts::checked_card(s, true)?)?;
             Ok(())
         })?;
     }
     let card = fs::read_to_string(dir.join("QUEUE.md"))?;
     for file in ["batch.txt", "invalid.txt"] {
-        assert!(card.contains(&format!("{file} 文件拒绝")));
+        let body = fs::read_to_string(path.join(file))?;
+        let prefix = body.trim_end().strip_suffix('}').unwrap();
+        assert!(serde_json::from_str::<Request>(prefix)?.valid(window));
+        assert!(serde_json::from_str::<Request>(&body).is_err());
+        let notice = format!("{file} 文件拒绝，格式错误，未登记请求");
+        assert_eq!(card.matches(&notice).count(), 1);
     }
     assert_eq!(l.s.book.seq, 2);
     assert!(l.s.book.jobs.is_empty() && !card.contains("同名"));
@@ -528,9 +542,9 @@ fn replay_shared_window_in_fresh_store() -> Result<()> {
     let source = archive();
     let export: Value = serde_json::from_slice(&fs::read(source.join("queue.json"))?)?;
     let window = field(&export["window"][0], "code")?;
-    let mut lab = new();
+    let mut lab = new_with_window(window);
     let store = &mut lab.s;
-    store.window = window.into();
+    let mut historical = new_with_window(window);
     for event in export["events"].as_array().unwrap() {
         let kind = field(event, "kind")?;
         let d = &event["detail"];
@@ -540,7 +554,13 @@ fn replay_shared_window_in_fresh_store() -> Result<()> {
                 let name = field(d, "file")?;
                 let req = serde_json::from_slice(&fs::read(source.join("requests").join(name))?)?;
                 let reply = store.accept(name, req, &lab.tools)?;
-                assert_eq!(json!(reply), d["reply"]);
+                let mut expected = d["reply"].clone();
+                if event["seq"] == 32 {
+                    assert_eq!(expected["result"], "整批拒绝");
+                    expected["batch_errors"] =
+                        json!([{"kind":"item","item":2,"field":"limit","step":1}]);
+                }
+                assert_eq!(json!(reply), expected);
             }
             "claim" => {
                 let flight = next.claim(window, &lab.tools);
@@ -572,20 +592,29 @@ fn replay_shared_window_in_fresh_store() -> Result<()> {
             "event {}",
             event["seq"]
         );
-        let card = store.view(kind != "close")?;
+        let card = prompts::checked_card(store, kind != "close")?;
         let old = fs::read_to_string(source.join(format!("cards/{:04}.md", store.book.seq)))?;
-        let comparable = card
+        // Loading the committed reply must keep the original rejection. Only
+        // re-evaluating the input in a fresh queue produces the new details.
+        historical.s.commit(
+            kind,
+            d.clone(),
+            serde_json::from_value(event["snapshot"].clone())?,
+        )?;
+        let original = prompts::checked_card(&historical.s, kind != "close")?;
+        let without_author = original
             .lines()
             .filter(|line| !line.starts_with("本步指定作者 "))
             .collect::<Vec<_>>()
             .join("\n");
-        assert_eq!(comparable, old.trim_end());
-        if let Some(f) = &store.book.active {
-            assert!(card.contains(match f.mode {
-                Mode::A => "本步指定作者 Codex",
-                Mode::B => "本步指定作者 CodeBuddy",
-            }));
-        }
+        assert_eq!(without_author, old.trim_end());
+        assert_eq!(
+            card,
+            original.replace(
+                "整批拒绝",
+                "整批拒绝（第 2 项第 1 步的 limit 应为 3 至 99）"
+            )
+        );
     }
     assert_eq!(store.book.launches, 5);
     println!("{} committed events replayed", store.book.seq);
