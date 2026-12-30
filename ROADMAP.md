@@ -51,7 +51,8 @@
 | 单执行位离线验证 | [#5 并发与隔离](https://github.com/punxch/superloop/issues/5) · [两窗结果与覆盖边界](design/16-pilot-concurrency.md) |
 | 历史数据离线验证 | [#6 跨格式迁移](https://github.com/punxch/superloop/issues/6) · [格式差异、故障记录与回退范围](design/17-pilot-migration.md) |
 | WorkBuddy 权限隔离 | [#7 离线复核](design/18-workbuddy-isolation.md)已完成。[实际进程与控制接口](https://github.com/punxch/superloop/issues/7)证据不足，桌面直连暂缓。 |
-| 暂缓的 WorkBuddy 桌面验证 | [#8 A/B 派单与查单](https://github.com/punxch/superloop/issues/8) · [#9 拒绝原因和作者提示](https://github.com/punxch/superloop/issues/9) |
+| WorkBuddy 派单与查单 | [#8 离线回放](design/19-workbuddy-orders.md)已完成。[实际桌面新派、换会话查单与回读](https://github.com/punxch/superloop/issues/8)待 #7 通过并获专项授权。 |
+| 暂缓的 WorkBuddy 桌面验证 | [#9 拒绝原因和作者提示](https://github.com/punxch/superloop/issues/9) |
 | 需另行授权 | [#10 真实工程隔离试点](https://github.com/punxch/superloop/issues/10) · [#13 正式仓库写回](https://github.com/punxch/superloop/issues/13) |
 | 暂缓的能力 | [#11 主动通知](https://github.com/punxch/superloop/issues/11) · [#12 登录自启](https://github.com/punxch/superloop/issues/12) · [#14 入站 MCP](https://github.com/punxch/superloop/issues/14) · [#15 可选执行器](https://github.com/punxch/superloop/issues/15) |
 

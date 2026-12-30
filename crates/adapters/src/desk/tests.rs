@@ -632,3 +632,81 @@ fn checkpoint_forks_do_not_affect_the_live_archive() -> Result<()> {
     assert!(unknown.jobs["J003"].receipt.is_none());
     Ok(())
 }
+
+#[test]
+fn pure_orders_keep_mode_and_card_reads_do_not_deliver() -> Result<()> {
+    // This stops at the in-memory scheduler and its disposable SQLite store. No worker.
+    let mut lab = new();
+    let request = |session: &str, id: &str, mode: &str| {
+        serde_json::from_value(json!({
+            "protocol_version":1, "window":"window", "session":session, "request_id":id,
+            "op":{"type":"submit","order":{"name":"project_pure", "text":"project/pure",
+                  "mode":mode,"steps":[{"limit":6}]}}
+        }))
+        .unwrap()
+    };
+    for (id, mode, other, job) in [("a", "A", "B", "J001"), ("b", "B", "A", "J002")] {
+        assert!(!pilot::allowed(&request("workbuddy", id, mode)));
+        let original = request("pilot", id, mode);
+        assert!(pilot::allowed(&original));
+        let first = lab.s.accept(&format!("{id}.txt"), original, &lab.tools)?;
+        assert_eq!(first.result, "已受理");
+        assert_eq!(first.jobs, [job]);
+        assert!(first.receipt.is_none());
+        let mut again = |m| {
+            lab.s.accept(
+                &format!("{id}-{m}.txt"),
+                request("pilot", id, m),
+                &lab.tools,
+            )
+        };
+        assert_eq!(again(mode)?, first);
+        assert_eq!(again(other)?.result, "请求冲突");
+    }
+    assert_eq!(lab.s.book.ready, ["J001", "J002"]);
+    assert_eq!(lab.s.book.jobs.len(), 2);
+    let queued = pilot::pilot_card(&lab.s, true)?;
+    for (id, job, mode, author) in [
+        ("a", "J001", Mode::A, "Codex，授权程序写入"),
+        ("b", "J002", Mode::B, "CodeBuddy，Codex 主控复核"),
+    ] {
+        assert!(queued.contains(&format!("{job}「project_pure」 排队中")));
+        assert!(queued.contains(&format!("{id} 已受理 {job} v1")));
+        if mode == Mode::B {
+            let mut unavailable = lab.s.book.clone();
+            lab.tools.b = false;
+            assert!(unavailable.claim("window", &lab.tools).is_none());
+            assert_eq!(unavailable.jobs[job].state.phase, Phase::Paused);
+            lab.tools.b = true;
+        }
+        let run = lab.claim();
+        let active = lab.s.book.active.as_ref().unwrap();
+        assert_eq!(active.job, job);
+        assert_eq!(active.mode, mode);
+        let before = (json!(lab.s.book), lab.s.db.total_changes());
+        let card = pilot::pilot_card(&lab.s, true)?;
+        assert!(card.contains(&format!("本步指定作者 {author}")));
+        assert!(card.contains(&format!("{job}「project_pure」 执行中 v2 · 当前 {mode:?} ")));
+        assert_eq!(pilot::pilot_card(&lab.s, true)?, card);
+        assert_eq!(before, (json!(lab.s.book), lab.s.db.total_changes()));
+
+        lab.verify();
+        assert_eq!(
+            lab.cmd(&format!("stop{id}"), ctrl(job, 2, "cancel")).result,
+            "取消中"
+        );
+        let late = json!({"run":run,"status":"pass","tokens":0});
+        let mut next = lab.s.book.clone();
+        finish_in(&mut next, &late, lab._dir.path())?;
+        lab.s.commit("finish", late.clone(), next)?;
+        assert!(finish_in(&mut lab.s.book, &late, lab._dir.path()).is_err());
+        let j = &lab.s.book.jobs[job];
+        assert_eq!(j.state.phase, Phase::Cancelled);
+        assert!(j.receipt.is_none() && j.proofs.is_empty() && j.tokens == 0);
+    }
+    let counts: (i64, i64, i64) = lab.s.db.query_row(
+        "SELECT (SELECT COUNT(*) FROM attempts), (SELECT COUNT(*) FROM receipts), (SELECT COUNT(*) FROM proofs)",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    assert_eq!(counts, (2, 0, 0));
+    Ok(())
+}

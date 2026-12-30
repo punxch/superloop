@@ -12,6 +12,8 @@ Superloop 在本机调度 AI 开发任务。监督器把请求写入 SQLite 队�
 
 [工单 #7 的桌面权限离线复核](design/18-workbuddy-isolation.md)保留同账户越权记录。独立桌面实际进程与控制接口仍缺证据，WorkBuddy 直连保持关闭。
 
+[工单 #8 的 A、B 派单与查单回放](design/19-workbuddy-orders.md)核对了受理、交付和隔离待复核三种结果。实际桌面新派与换会话查单仍待验证。
+
 [路线图](ROADMAP.md) · [设计目录](design/README.md) · [术语表](GLOSSARY.md) · [试用指南](packaging/GUIDE.md)
 
 ## 从源码构建
