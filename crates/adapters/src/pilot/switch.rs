@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 pub(super) const OLD: &str = "0.3.27";
 const OLD_SHA: &str = "677053a22d78fbb3040a76b5c97c0dce70e4c09ef5d1e458e38404735d4e6f4f";
 
-const HISTORY: [(&str, &str); 5] = [
+const BASELINE: &str = "0.3.27+4.2";
+const HISTORY: [(&str, &str); 6] = [
     (
         "0.3.27+1",
         "ce989ad8fb93f23e1e9dfaee1321bc3394c9afe4632ffc1ccbf20deafc735721",
@@ -24,6 +25,10 @@ const HISTORY: [(&str, &str); 5] = [
     (
         "0.3.27+4.1",
         "cd6be83e759f3b28e76b46a2ffeb34713c2e058ddf7133c047b9861af0af851f",
+    ),
+    (
+        BASELINE,
+        "833fbef08da7e15fc50033c9d97dfbd17d91387392d83a12b6fced22b0e15d50",
     ),
 ];
 
@@ -52,6 +57,7 @@ fn verify_archive(version: &str) -> Result<()> {
         "0.3.27+3" => "0fd5bfc58f68e57c00f56922491b7200374777df3085b3f2ca67f51a4f1ddd52",
         "0.3.27+4" => "e93e2e5982b6c219829c9cb4b648d2e07e4a56a340c9b33f65949c26618f2f79",
         "0.3.27+4.1" => "4f2a483dc55300a27c381b8a0f80d931f3a72c04bc48791182b78aa136e82abe",
+        BASELINE => "63ffd726ff0198e92dc15ca80d324c13e619cd5e205556f7b18bef88d807fc15",
         _ => bail!("未知历史包"),
     };
     let archive = Path::new("releases").join(format!("superloop-{version}-macos-arm64.tar.gz"));
@@ -78,7 +84,7 @@ fn previous_build(version: &str, expected: &str) -> Result<()> {
         );
         relocated = true;
     }
-    if relocated {
+    if relocated || version == BASELINE {
         verify_archive(version)?;
     }
     Ok(())
@@ -266,6 +272,31 @@ fn check(ctl: &Control, base: &Path, new_sha: &str, windows: &Value) -> Result<(
     Ok(())
 }
 
+// +4.2 may have been selected, then returned to the original read-only
+// release before opening its first window. It still writes a handover.
+// Accept only that exact idle state and the complete pre-upgrade inventory.
+fn check_idle_baseline(
+    path: &Path,
+    digest: &str,
+    root: [u64; 2],
+    windows: &Value,
+    new_sha: &str,
+) -> Result<()> {
+    let mut earlier = windows.as_object().context("缺少窗口清单")?.clone();
+    earlier.retain(|_, item| item["manifest"] != new_sha);
+    ensure!(
+        earlier.values().all(|item| item["manifest"] != digest)
+            && read(path)?
+                == json!({
+                    "control":{"version":BASELINE, "manifest":digest, "root":root,
+                               "phase":"ready","owner":0,"window":null},
+                    "windows":earlier
+                }),
+        "未开窗的 +4.2 交接记录不符"
+    );
+    Ok(())
+}
+
 fn check_handover(
     path: &Path,
     version: &str,
@@ -373,6 +404,11 @@ pub(super) fn select(target: &str) -> Result<Value> {
         {
             previous_build(version, digest)?;
             check_handover(&path, version, digest, current.root, &windows)?;
+        } else if version == BASELINE
+            && (path.try_exists()? || Path::new("releases").join(BASELINE).try_exists()?)
+        {
+            previous_build(version, digest)?;
+            check_idle_baseline(&path, digest, current.root, &windows, &new_sha)?;
         } else {
             ensure!(!path.try_exists()?, "历史试用版窗口缺失 {version}");
         }
@@ -489,6 +525,43 @@ mod tests {
             assert!(!relocated_asset(path, &json!(old), &sha(b"changed")));
             assert!(!relocated_asset("other", &json!(old), &new));
         }
+    }
+
+    #[test]
+    fn idle_baseline_binds_every_earlier_window_and_never_owns_one() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("idle.json");
+        let root = [1, 2];
+        let entry = json!({"control":{"version":BASELINE,"manifest":"prior","root":root,
+            "phase":"ready","owner":0,"window":null},
+            "windows":{"first":{"manifest":"original","receipts":["one"]}}});
+        let mut actual = entry["windows"].clone();
+        let verify = |w: &Value| check_idle_baseline(&path, "prior", root, w, "new");
+        assert!(verify(&actual).is_err());
+        save(&path, &entry)?;
+        verify(&actual)?;
+        actual["later"] = json!({"manifest":"new"});
+        verify(&actual)?;
+        for (key, bad) in [
+            ("owner", json!(1)),
+            ("phase", json!("quarantined")),
+            ("window", json!("first")),
+            ("manifest", json!("other")),
+            ("version", json!(OLD)),
+            ("root", json!([1, 3])),
+        ] {
+            let mut changed = entry.clone();
+            changed["control"][key] = bad;
+            save(&path, &changed)?;
+            assert!(verify(&actual).is_err());
+        }
+        save(&path, &entry)?;
+        assert!(verify(&json!({})).is_err());
+        actual["extra"] = json!({"manifest":"prior"});
+        assert!(verify(&actual).is_err());
+        actual["extra"] = json!({"manifest":"original"});
+        assert!(verify(&actual).is_err());
+        Ok(())
     }
 
     #[test]

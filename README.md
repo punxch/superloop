@@ -2,7 +2,7 @@
 
 Superloop 在本机调度 AI 开发任务。监督器把请求写入 SQLite 队列，限制可写文件和用量，独立验收候选副本，交付补丁和报告。
 
-**默认安装为 [`v0.3.27+4.2`](design/15-pilot-release.md)，已就绪，未启动派单。** 仅限五类登记临时工程和已有内置样本。0.3.27 保留作只读回退，`v0.3.27+3` 保留作历史对照。原 +4 不采用。手动启动，一次执行一个步骤。继续暂停上下文压缩，跳过 WorkBuddy 桌面直连，不开放真实工程。
+**默认安装为 [`v0.3.27+4.3`](design/27-pilot-release.md)，已就绪，未启动派单。** 仅限五类登记临时工程和已有内置样本。0.3.27 保留作只读回退，`v0.3.27+3` 保留作历史对照。原 +4 不采用。手动启动，一次执行一个步骤。继续暂停上下文压缩，跳过 WorkBuddy 桌面直连，不开放真实工程。
 
 [两时段配对验收](design/13-pilot-paired.md)中，+4.1 首试交付 10/10，两个正常窗口均可恢复回退。+3 的 Web B 无改动，原双侧验收未通过。[离线复核](design/14-pilot-quarantine.md)保留了 +4.1 原包隔离后无法恢复的记录。+4.2 可在核对异常关闭证据后恢复同一窗口并退至首版只读查询，隔离继续有效。试用限独立安装和可丢弃的工程副本，隔离后停止派发并保留现场。
 
@@ -14,13 +14,13 @@ Superloop 在本机调度 AI 开发任务。监督器把请求写入 SQLite 队�
 
 [工单 #8 的 A、B 派单与查单回放](design/19-workbuddy-orders.md)核对了受理、交付和隔离待复核三种结果。实际桌面新派与换会话查单仍待验证。
 
-[工单 #9 的源码修复](design/20-workbuddy-prompts.md)区分格式错误与窗口无效，整批拒绝时标明出错项、步骤和字段。试用窗口单独归档拒绝文件，已离线验证整窗恢复和实际只读回退。尚未更新发行包或验证实际桌面显示。
+[工单 #9 的源码修复](design/20-workbuddy-prompts.md)区分格式错误与窗口无效，整批拒绝时标明出错项、步骤和字段。试用窗口单独归档拒绝文件，已离线验证整窗恢复和实际只读回退。+4.3 已包含修复。工单保持开启，实际桌面显示待验证。
 
 [工单 #10 的工程隔离模拟](design/21-project-isolation.md)用五类登记临时工程复验 A、B 的 10 组历史交付。补丁均在独立副本复测并撤回。真实工程仍未授权。
 
 [工单 #11 的主动通知模拟](design/22-notification-simulation.md)验证了空队列静默、重复提醒抑制和送达不明时停止提醒。仅使用历史记录和模拟时钟。实际主动通知和后台巡检保持关闭。
 
-[工单 #12 的登录自启模拟](design/23-login-simulation.md)中，本地修复版在退避期间停止或重启次数耗尽后，均能恢复故障窗口并在隔离下只读回退。原包两份旧现场仍缺关闭证据，累计验收超时。默认 +4.2 继续手动启动。
+[工单 #12 的登录自启模拟](design/23-login-simulation.md)中，本地修复版在退避期间停止或重启次数耗尽后，均能恢复故障窗口并在隔离下只读回退。原包两份旧现场仍缺关闭证据，累计验收超时。+4.3 已包含修复，仍须手动启动。
 
 [工单 #13 的写回边界演练](design/24-writeback-simulation.md)在独立 Git 副本中复测并撤回 10 份已验收补丁。正式仓库写回仍未获准。写回、提交、推送、合并与部署分别授权。
 
@@ -36,7 +36,8 @@ Superloop 在本机调度 AI 开发任务。监督器把请求写入 SQLite 队�
 
 ```sh
 cargo test --workspace --locked
-cargo build --workspace --release --locked
+RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=cargo --remap-path-prefix=$PWD=superloop" \
+  cargo build --release --locked --bin superloop
 ./target/release/superloop --version
 ./target/release/superloop --help
 ```
@@ -62,6 +63,8 @@ git hook run pre-commit
 
 ## 打包与诊断
 
+[本机切换记录与包摘要](design/27-pilot-release.md)说明了当前安装状态。包内指南保留候选验收时的说明，以便逐字节复核。GitHub 仅保存源码、文档和标签。
+
 在登记的 Apple 芯片 Mac 上使用 Python 3.14。以下命令只在 `var/` 下新建独立试用目录并诊断，不激活、不派单。保留原安装和队列。
 
 将下方的 `示例卷` 换成已登记的外置卷名。每个运行试用程序的终端都要设置 `SUPERLOOP_VOLUME`，只填卷名。未设置或挂载位置不符时，卷检查失败。
@@ -69,7 +72,7 @@ git hook run pre-commit
 ```sh
 export SUPERLOOP_VOLUME='示例卷'
 pilot_root=$(python3.14 -IBS packaging/package.py)
-(cd "$pilot_root" && ./releases/0.3.27+4.2/superloop pilot doctor)
+(cd "$pilot_root" && ./releases/0.3.27+4.3/superloop pilot doctor)
 ```
 
 试用程序核对安装路径、文件摘要、指定外置卷的挂载位置和本机工具路径。A 依赖 Codex CLI。B 还需要支持 `--system-prompt` 的 CodeBuddy CLI、Node、Bridge 和 Agent Rack。登录凭据、第三方工具和旧版安装均由本机提供。新解包目录缺少 B 的桥接依赖时，诊断会列出缺项。**实际派单会消耗模型额度。** 激活、派单、取件和回退见[操作指南](packaging/GUIDE.md)。

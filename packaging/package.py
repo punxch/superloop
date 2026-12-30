@@ -9,7 +9,7 @@ import tarfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.3.27+4.2"
+VERSION = "0.3.27+4.3"
 REL = Path("releases")/VERSION
 BUNDLE = Path("releases")/f"superloop-{VERSION}-macos-arm64.tar.gz"
 BIN = REL/"superloop"
