@@ -2,7 +2,9 @@
 
 Superloop 在本机调度 AI 开发任务。监督器把请求写入 SQLite 队列，限制可写文件和用量，独立验收候选副本，交付补丁和报告。
 
-**当前试用版 0.3.27+3** 只接受五类登记的临时工程和内置 `units` 样本。手动启动，一次执行一个步骤。WorkBuddy 桌面直连和真实工程入口保持关闭。
+**试用基线为 `v0.3.27+3`，当前源码构建修订候选版 `0.3.27+4.1`。** 原 +4 不采用。修订版可继续用于五类登记临时工程和内置 `units` 样本。手动启动，一次执行一个步骤。WorkBuddy 桌面直连和真实工程入口保持关闭。
+
+[作者写入修复与五轮复测](design/12-pilot-writer-recovery.md)中，修订版交付 52/52，基线交付 52/53。完整的 25 对 B 任务合计节省 19.28% token，耗时缩短 9.80%。基线有一次无改动失败，原窗口仍隔离。修订版能只读核对失败用量，不能据此补发回执或重开窗口。
 
 [设计目录](design/README.md) · [路线图](ROADMAP.md) · [试用指南](packaging/GUIDE.md)
 
@@ -21,14 +23,14 @@ cargo build --workspace --release --locked
 
 ## 打包与诊断
 
-在登记的 Apple 芯片 Mac 上使用 Python 3.14。打包命令把程序、清单、指南和固定样本写到 `var/` 下的新目录，输出目录路径。诊断不会派单。
+在登记的 Apple 芯片 Mac 上使用 Python 3.14。以下命令只在 `var/` 下新建候选版目录并诊断，不激活、不派单。保留原安装和队列。
 
 将下方的 `示例卷` 换成已登记的外置卷名。每个运行试用程序的终端都要设置 `SUPERLOOP_VOLUME`，只填卷名。未设置或挂载位置不符时，卷检查失败。
 
 ```sh
 export SUPERLOOP_VOLUME='示例卷'
 pilot_root=$(python3.14 -IBS packaging/package.py)
-(cd "$pilot_root" && ./releases/0.3.27+3/superloop pilot doctor)
+(cd "$pilot_root" && ./releases/0.3.27+4.1/superloop pilot doctor)
 ```
 
 试用程序核对安装路径、文件摘要、指定外置卷的挂载位置和本机工具路径。A 依赖 Codex CLI。B 还需要支持 `--system-prompt` 的 CodeBuddy CLI、Node、Bridge 和 Agent Rack。登录凭据、第三方工具和旧版安装均由本机提供。新解包目录缺少 B 的桥接依赖时，诊断会列出缺项。**实际派单会消耗模型额度。** 激活、派单、取件和回退见[操作指南](packaging/GUIDE.md)。

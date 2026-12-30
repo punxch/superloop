@@ -64,7 +64,11 @@ def writer_sample(files, part, call, record):
                 prompt=writer.get("system_prompt_sha256"), inputs=inputs, role=role)
 
 
-def measured(root, current, authors=None):
+def backup(root, window):
+    return root / "windows" / window / "backup"
+
+
+def measured(root, current, authors=None, source=backup):
     data = json.loads((root / "assessment.json").read_bytes())
     expected = [(i + 1, p, m) for i in range(5) for p in PROJECTS[i:] + PROJECTS[:i]
                 for m in ("AB" if i % 2 == 0 else "BA")]
@@ -87,7 +91,7 @@ def measured(root, current, authors=None):
         lead = [p["roles"]["lead" if mode == "B" else "review"] for p in parts]
         writers = [p["roles"]["author"] for p in parts]
         if current and mode == "B":
-            path = root / "windows" / run.split("-")[0] / "backup/runs" / run / "evidence.json"
+            path = source(root, run.split("-")[0]) / "runs" / run / "evidence.json"
             files = json.loads(path.read_bytes())["files"]
             for index, (part, role) in enumerate(zip(parts, lead, strict=True)):
                 record = json.loads(files[f"runs/{part['run']}/evidence.json"])
@@ -128,7 +132,7 @@ def clock_bounds(begin, end, submitted_us, finished_us):
     return (last - first - end["elapsed_ns"]) / 1e6
 
 
-def check_clocks(root):
+def check_clocks(root, source=backup):
     events = [json.loads(line) for line in (root / "events.jsonl").read_bytes().splitlines()]
     jobs = json.loads((root / "assessment.json").read_bytes())["jobs"]
     pairs = [(a, b) for a, b in zip(events, events[1:]) if b["kind"] == "pass"]
@@ -137,7 +141,7 @@ def check_clocks(root):
         require(begin["kind"] == "begin" and begin["run"] == end["run"] == job["run"]
                 and job["elapsed_ns"] == end["elapsed_ns"], "timing identity")
         window, name, *_ = job["run"].split("-")
-        db = root / "windows" / window / "backup/queue.sqlite3"
+        db = source(root, window) / "queue.sqlite3"
         with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as queue:
             seq = end["seq"]
             (request, submitted, detail), (finish, finished, snapshot) = queue.execute(

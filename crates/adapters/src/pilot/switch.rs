@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 pub(super) const OLD: &str = "0.3.27";
 const OLD_SHA: &str = "677053a22d78fbb3040a76b5c97c0dce70e4c09ef5d1e458e38404735d4e6f4f";
 
-const HISTORY: [(&str, &str); 2] = [
+const HISTORY: [(&str, &str); 4] = [
     (
         "0.3.27+1",
         "ce989ad8fb93f23e1e9dfaee1321bc3394c9afe4632ffc1ccbf20deafc735721",
@@ -12,6 +12,14 @@ const HISTORY: [(&str, &str); 2] = [
     (
         "0.3.27+2",
         "3f6196daa17bcd55fbf88ca88e949dd7600e9f67ca1cd8d9e5d7aab4b90e0f37",
+    ),
+    (
+        "0.3.27+3",
+        "74b47214a9e14a3c9e9a4abad19fb79267bda0abdacf249a428b70bd53eb9d90",
+    ),
+    (
+        "0.3.27+4",
+        "71a5296c1e711a0c311fddef680b2ec38150738684620f5060c6ebbc66b563d7",
     ),
 ];
 

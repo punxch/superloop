@@ -3,6 +3,64 @@ use super::*;
 const NO_DIFF: &str = "CVhn7ZV9uai";
 const TIMEOUT: &str = "Cr6vL6CpWdN";
 
+#[test]
+fn registered_b_requires_two_independent_in_scope_proposals_before_permit() -> Result<()> {
+    let proposal = |thread: &str, file: &str| json!({"thread":thread,"files":[file]});
+    let first = proposal("one", "units.py");
+    let outside = proposal("two", "check.py");
+    for (a, b, permitted) in [
+        (first.clone(), Value::Null, false),
+        (first.clone(), json!({"thread":"two"}), false),
+        (first.clone(), outside.clone(), false),
+        (first.clone(), first.clone(), false),
+        (proposal("one", "check.py"), outside, false),
+        (first, proposal("two", "units.py"), true),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let step = step::Step::from_value(
+            json!({"run":"R1","job":"J1","step":1,"mode":Mode::B,
+                   "limit":12,"attempt":1,"challenge":false,"delay":0,"text":"test"}),
+            std::sync::mpsc::channel().0,
+        )?;
+        let mut lab = Lab::setup(root.into(), root.into(), Some(step))?;
+        lab.state.phase = Phase::Running;
+        lab.state.mode = Some(Mode::B);
+        fs::create_dir(root.join("repo"))?;
+        fs::write(root.join("repo/units.py"), "source")?;
+        fs::write(root.join("repo/check.py"), "public")?;
+        lab.contract = json!({"baseline_ref":digest(b"source"),"public_ref":digest(b"public")});
+        fs::create_dir_all(root.join("extensions/pilot"))?;
+        let adapter = "extensions/pilot/scope_actor.py";
+        fs::write(
+            root.join(adapter),
+            r#"import json, os, sys
+from pathlib import Path
+assert sys.argv[2] == "scope" and json.load(sys.stdin) is None
+assert os.environ["HOME"] != "/var/empty"
+reply = Path("first.json")
+if not reply.exists():
+    reply = Path("second.json")
+data = json.loads(reply.read_text())
+reply.unlink()
+if data is None:
+    sys.exit(0)
+print(json.dumps(dict(role="scope", exit=0, usage=dict(input_tokens=1, output_tokens=1), **data)))
+"#,
+        )?;
+        lab.register(adapter)?;
+        create(&root.join("first.json"), &a)?;
+        create(&root.join("second.json"), &b)?;
+        lab.delegated_candidate().unwrap_err();
+        assert_eq!(
+            root.join("vault/permit.json").try_exists()?,
+            permitted,
+            "{a} {b}"
+        );
+    }
+    Ok(())
+}
+
 fn replay(batch: &str, change: impl FnOnce(&mut Lab, &Path) -> Result<()>) -> Result<Value> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let source = root.join("archive/phase3-25/rejected").join(batch);
@@ -63,11 +121,15 @@ sys.exit(Path("diagnostic").read_text() if Path("diagnostic").exists() else "rac
     )?;
     lab.register(adapter)?;
     change(&mut lab, &output)?;
-    let err = lab.call("delegate", "delegate", Value::Null).unwrap_err();
+    failed_call(lab, Value::Null)
+}
+
+fn failed_call(mut lab: Lab, request: Value) -> Result<Value> {
+    let err = lab.call("delegate", "delegate", request).unwrap_err();
     assert!(!err.to_string().contains("PRIVATE_MARKER"));
     lab.quarantine()?;
     lab.archive()?;
-    let saved = json_file(&path.join("evidence.json"))?;
+    let saved = json_file(&lab.path.join("evidence.json"))?;
     assert!(!saved.to_string().contains("PRIVATE_MARKER"));
     assert_eq!(saved["proofs"], json!([]));
     assert_eq!(saved["trial_receipts"], json!([]));
@@ -87,6 +149,183 @@ sys.exit(Path("diagnostic").read_text() if Path("diagnostic").exists() else "rac
         usize::from(call["actual"].is_null())
     );
     Ok(call.clone())
+}
+
+fn no_change(fault: Value) -> Result<Value> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let step = step::Step::from_value(
+        json!({"run":"R1","job":"J1","step":1,"mode":Mode::B,
+               "limit":12,"attempt":1,"challenge":false,"delay":0,"text":"test"}),
+        std::sync::mpsc::channel().0,
+    )?;
+    let mut lab = Lab::setup(root.into(), root.into(), Some(step))?;
+    lab.state.phase = Phase::Running;
+    lab.state.mode = Some(Mode::B);
+    fs::create_dir(root.join("repo"))?;
+    fs::write(root.join("repo/units.py"), "source")?;
+    fs::write(root.join("repo/check.py"), "public")?;
+    fs::write(root.join("vault/contract.json"), "{}")?;
+    lab.contract = json!({"baseline_ref":digest(b"source"),"public_ref":digest(b"public"),
+                          "contract_ref":digest(b"{}")});
+    lab.permit(Mode::B)?;
+    if fault == "stale" {
+        fs::write(root.join("vault/buddy-meter.json"), "old")?;
+    }
+    fs::create_dir_all(root.join("extensions/pilot"))?;
+    let adapter = B_EDITOR;
+    fs::write(
+        root.join(adapter),
+        r#"import hashlib, json, sys, time
+from datetime import datetime, timezone
+from pathlib import Path
+
+fault = json.load(sys.stdin)
+vault = Path("vault")
+permit = (vault / "permit.json").read_bytes()
+p = json.loads(permit)
+identity = {k:p[k] for k in ("job_id", "step_id", "attempt_id", "operation_id", "call_id",
+                             "epoch", "contract_ref", "baseline_ref", "public_ref")}
+identity.update(permit_ref=hashlib.sha256(permit).hexdigest(), pgid=32, started_ns=time.time_ns())
+(vault / "used").write_text(identity["permit_ref"])
+model = "deepseek-v4.1-flash"
+start = dict(identity, requested_model=model, writer_closed=False, writer_verified=False,
+             prompt_sha256="a"*64, system_prompt_sha256="b"*64, policy_ref="c"*64)
+def usage(i, o, cached):
+    return dict(input_tokens=i, output_tokens=o, cache_creation_input_tokens=0,
+                cache_read_input_tokens=cached)
+def message(mid, counts):
+    return dict(type="assistant", source="message.usage", usage=counts,
+                message_id_sha256=mid*64, observed_ns=time.time_ns())
+messages = [message("d", usage(5037, 89, 0)), message("e", usage(5342, 387, 4864))]
+counts = dict(assistant=4, system=2, result=1, user=1, other=0, missing_message=2,
+              missing_usage=2, missing_id=2, invalid_usage=1, duplicate=0)
+meter = dict(identity, observations=messages, state="final", counts=counts, usage=usage(10379,476,4864))
+end = dict(start, writer_closed=True, ended_ns=time.time_ns(), exit=0, error="candidate_mismatch",
+           model=model, model_source="assistant", turns=6, reported_usd=0, usage=meter["usage"].copy())
+def iso(ns):
+    return datetime.fromtimestamp(ns//1000000/1000,timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]+"Z"
+bridge = dict(invocation_id="wb_18eae960-7cfb-4067-b588-09c768629247", operation="execute",
+              task_label="sl324-"+p["job_id"].lower(), cwd=str(Path(sys.argv[1])/"repo"),
+              started_at=iso(start["started_ns"]), completed_at=iso(end["ended_ns"]),
+              outcome="failed", error_code="PROCESS_FAILED")
+first = dict(stage="STARTED", policy="read-only", at=start["started_ns"]//1000000/1000, sessionId="rack")
+last = dict(stage="EXIT", status="failed", exit=1, ack=False, problem="INCOMPLETE", at=time.time_ns()//1000000/1000)
+leader = dict(thread="01a2c319-e0a1-7c73-882e-0e8b6a571493", model="gpt-6.3-astra",
+              usage=dict(input_tokens=17016, output_tokens=94, cached_input_tokens=15580))
+error = dict(error="no_diff")
+if fault == "replace":
+    Path("replacement").write_text("source")
+    Path("replacement").replace("repo/units.py")
+elif fault == "changed":
+    Path("repo/units.py").write_text("changed")
+elif fault == "public":
+    Path("replacement").write_text("public")
+    Path("replacement").replace("repo/check.py")
+elif fault == "interrupted":
+    end["error"] = "interrupted"
+    meter.update(model=model, terminal_source="interrupted_result")
+elif fault == "cache":
+    messages[1]["usage"]["cache_read_input_tokens"] = 6000
+    meter["usage"]["cache_read_input_tokens"] = end["usage"]["cache_read_input_tokens"] = 6000
+elif isinstance(fault, list):
+    target, key, value = fault
+    if target == "file":
+        Path("replacement").write_text(value)
+        Path("replacement").replace(vault / key)
+    else:
+        records = dict(start=start, end=end, bridge=bridge, error=error, meter=meter, counts=counts,
+                       message=messages[1], tokens=messages[1]["usage"], lead=leader["usage"], last=last)
+        records[target][key] = value
+for name, data in [("buddy-started.json", start), ("buddy-ended.json", end),
+                   ("buddy-meter.json", meter), ("usage.json", leader), ("leader-error.json", error),
+                   ("bridge.jsonl", bridge)]:
+    (vault / name).write_text(json.dumps(data))
+(vault / "activity.jsonl").write_text(json.dumps(first)+"\n"+json.dumps(last)+"\n")
+sys.exit("rack_exit")
+"#,
+    )?;
+    lab.register(adapter)?;
+    let call = failed_call(lab, fault.clone())?;
+    assert_eq!(call["stderr_ref"], digest(b"rack_exit\n"), "{fault}");
+    Ok(call)
+}
+
+#[test]
+fn worker_no_change_bills_both_roles_but_still_fails() -> Result<()> {
+    let call = no_change(Value::Null)?;
+    assert_eq!(call["result"]["stage"], "worker_no_change");
+    assert_eq!(call["result"]["leader_tokens"], 17110);
+    assert_eq!(call["result"]["writer_tokens"], 10855);
+    assert!(call["result"]["meter_ref"].is_string());
+    assert_eq!(call["actual"], 27965);
+    let at_limit = no_change(json!(["lead", "input_tokens", 189051]))?;
+    assert_eq!(at_limit["actual"], 200000);
+    let interrupted = no_change(json!("interrupted"))?;
+    assert_eq!(interrupted["result"]["stage"], "worker_interrupted");
+    assert_eq!(interrupted["actual"], 27965);
+    Ok(())
+}
+
+#[test]
+fn worker_no_change_requires_original_target_and_unambiguous_receipts() -> Result<()> {
+    let faults = json!([
+        "stale",
+        "replace",
+        "changed",
+        "public",
+        "cache",
+        ["file", "contract.json", "other"],
+        ["file", "written.json", "{}"],
+        ["file", "cancel", ""],
+        ["file", "used", "reused"],
+        ["file", "permit.json", "{}"],
+        ["error", "error", "missing_command"],
+        ["last", "problem", "AUTH_REQUIRED"],
+        ["bridge", "error_code", "TIMEOUT"],
+        ["bridge", "invocation_id", ""],
+        ["bridge", "task_label", "other"],
+        ["bridge", "completed_at", "2025-01-01T00:00:00.000Z"],
+        ["end", "error", "worker_timeout"],
+        ["end", "error", "interrupted"],
+        ["end", "exit", -9],
+        ["end", "writer_closed", false],
+        ["end", "writer_verified", true],
+        ["end", "model", "wrong"],
+        ["end", "model_source", "init"],
+        ["end", "usage", {}],
+        ["end", "ended_ns", 1],
+        ["end", "operation_id", "other"],
+        ["start", "requested_model", "other"],
+        ["start", "pgid", 999],
+        ["start", "policy_ref", "other"],
+        ["meter", "state", "provisional"],
+        ["meter", "permit_ref", "other"],
+        ["meter", "model", "other"],
+        ["meter", "terminal_source", "interrupted_result"],
+        ["meter", "observations", []],
+        ["counts", "result", 2],
+        ["counts", "duplicate", 1],
+        ["counts", "assistant", 1],
+        ["message", "type", "system"],
+        ["message", "source", "usage"],
+        ["message", "message_id_sha256", "d".repeat(64)],
+        ["message", "message_id_sha256", null],
+        ["message", "observed_ns", 1],
+        ["tokens", "input_tokens", 5343],
+        ["tokens", "output_tokens", 0],
+        ["tokens", "cache_read_input_tokens", 4863],
+        ["tokens", "cache_creation_input_tokens", null],
+        ["tokens", "extra", 0],
+        ["lead", "cached_input_tokens", 17017],
+        ["lead", "input_tokens", 189052]
+    ]);
+    for fault in faults.as_array().unwrap() {
+        let call = no_change(fault.clone())?;
+        assert_eq!(call["actual"], Value::Null, "{fault}");
+        assert!(call["result"].get("writer_tokens").is_none(), "{fault}");
+    }
+    Ok(())
 }
 
 #[test]

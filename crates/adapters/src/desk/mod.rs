@@ -73,6 +73,8 @@ pub(crate) fn ready(book: &Book) -> Ready {
             "extensions/phase3-24d/delegate.py",
             "extensions/pilot/delegate.py",
             "extensions/pilot/author.py",
+            crate::trial::B_SCOPE,
+            crate::trial::B_EDITOR,
             "extensions/pilot/bridge.mjs",
             "extensions/phase3-24c/buddy.py",
             "releases/0.3.4/vendor/bridge/mcp-server/dist/src/server.js",

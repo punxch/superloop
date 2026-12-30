@@ -17,6 +17,10 @@ use superloop_app::trial::{complete_report, transition, verification};
 use superloop_contracts::trial::{Binding, Report};
 use superloop_core::{Command, Effect, Fact, Input, Kind, Mode, Phase, State, decide};
 
+pub(crate) use host::reconcile::reconcile;
+pub(crate) const B_EDITOR: &str = "extensions/pilot/editor.py";
+pub(crate) const B_SCOPE: &str = "extensions/pilot/scope_actor.py";
+
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }

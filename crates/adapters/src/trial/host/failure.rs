@@ -20,6 +20,7 @@ enum Stage {
     WrittenTimeout,
     WorkerTimeout,
     WorkerInterrupted,
+    WorkerNoChange,
     #[default]
     Unknown,
 }
@@ -28,9 +29,10 @@ impl Failure {
     pub(super) fn actual(&self) -> Option<u64> {
         match self.stage {
             Stage::NoDiff | Stage::BridgeTimeoutBeforeWorker => self.leader_tokens,
-            Stage::WrittenTimeout | Stage::WorkerTimeout | Stage::WorkerInterrupted => {
-                self.leader_tokens?.checked_add(self.writer_tokens?)
-            }
+            Stage::WrittenTimeout
+            | Stage::WorkerTimeout
+            | Stage::WorkerInterrupted
+            | Stage::WorkerNoChange => self.leader_tokens?.checked_add(self.writer_tokens?),
             Stage::Unknown => None,
         }
     }
@@ -58,7 +60,7 @@ struct LeaderError {
     error: String,
 }
 
-fn bytes(path: &Path) -> Result<Vec<u8>> {
+pub(super) fn bytes(path: &Path) -> Result<Vec<u8>> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let file = File::from(open(path, flags, FileMode::empty())?);
     let info = file.metadata()?;
@@ -66,7 +68,7 @@ fn bytes(path: &Path) -> Result<Vec<u8>> {
     read(file)
 }
 
-fn record(path: &Path) -> Result<Value> {
+pub(super) fn record(path: &Path) -> Result<Value> {
     Ok(serde_json::from_slice(&bytes(path)?)?)
 }
 
@@ -138,18 +140,22 @@ pub(super) fn inspect(lab: &Lab, permit: Option<String>, rack_failed: bool) -> R
         meter_ref: meter_digest(lab, &vault, &permit).ok(),
         ..Default::default()
     };
-    if let Ok(tokens) = leader_usage(lab, &vault) {
+    if let Ok(usage) = leader_usage(lab, &vault) {
+        let tokens = usage.input_tokens + usage.output_tokens;
         result.leader_tokens = Some(tokens);
         if rack_failed {
             result.stage = stage(lab, &vault, &permit).unwrap_or_default();
-            if matches!(
-                result.stage,
-                Stage::WorkerInterrupted | Stage::WorkerTimeout | Stage::WrittenTimeout
-            ) {
+            let no_change = matches!(result.stage, Stage::WorkerNoChange);
+            if (no_change && usage.input_tokens > 0)
+                || matches!(
+                    result.stage,
+                    Stage::WorkerInterrupted | Stage::WorkerTimeout | Stage::WrittenTimeout
+                )
+            {
                 result.writer_tokens = result
                     .meter_ref
                     .as_ref()
-                    .and_then(|reference| terminal_usage(&vault, reference).ok())
+                    .and_then(|reference| terminal_usage(&vault, reference, no_change).ok())
                     .filter(|writer| tokens + writer <= 200_000);
             }
         }
@@ -201,21 +207,16 @@ fn meter_digest(lab: &Lab, vault: &Path, permit: &str) -> Result<String> {
     Ok(digest(&data))
 }
 
-fn terminal_usage(vault: &Path, reference: &str) -> Result<u64> {
+fn terminal_usage(vault: &Path, reference: &str, no_change: bool) -> Result<u64> {
     let data = bytes(&vault.join("buddy-meter.json"))?;
     ensure!(digest(&data) == reference);
     let meter: Value = serde_json::from_slice(&data)?;
     let end = record(&vault.join("buddy-ended.json"))?;
     ensure!(
         meter["state"] == "final"
-            && meter["terminal_source"] == "interrupted_result"
             && meter["counts"]["result"] == 1
-            && meter["model"] == "deepseek-v4.1-flash"
-            && end["requested_model"] == meter["model"]
-            && matches!(
-                end["model_source"].as_str(),
-                Some("assistant" | "result" | "init")
-            )
+            && end["model"] == "deepseek-v4.1-flash"
+            && end["requested_model"] == end["model"]
     );
     for key in [
         "job_id",
@@ -230,11 +231,21 @@ fn terminal_usage(vault: &Path, reference: &str) -> Result<u64> {
         "public_ref",
         "started_ns",
         "pgid",
-        "model",
         "usage",
     ] {
         ensure!(meter[key] == end[key]);
     }
+    if no_change {
+        return normal_usage(&meter, &end);
+    }
+    ensure!(
+        meter["terminal_source"] == "interrupted_result"
+            && meter["model"] == end["model"]
+            && matches!(
+                end["model_source"].as_str(),
+                Some("assistant" | "result" | "init")
+            )
+    );
     let usage = meter["usage"].as_object().context("缺少作者最终计量")?;
     for (key, value) in usage {
         ensure!(
@@ -258,7 +269,82 @@ fn terminal_usage(vault: &Path, reference: &str) -> Result<u64> {
     Ok(input + output)
 }
 
-fn leader_usage(lab: &Lab, vault: &Path) -> Result<u64> {
+fn sha256(value: &Value) -> Result<&str> {
+    let hash = value.as_str().context("缺少摘要")?;
+    ensure!(
+        hash.len() == 64
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    );
+    Ok(hash)
+}
+
+fn message_usage(usage: &Value) -> Result<[u64; 4]> {
+    ensure!(usage.as_object().is_some_and(|v| v.len() == 4));
+    let count = |key: &str| {
+        usage[key]
+            .as_u64()
+            .filter(|n| *n <= 200_000)
+            .context("作者计量无效")
+    };
+    let input = count("input_tokens")?;
+    let output = count("output_tokens")?;
+    let created = count("cache_creation_input_tokens")?;
+    let read = count("cache_read_input_tokens")?;
+    ensure!(input > 0 && output > 0 && created + read <= input);
+    Ok([input, output, created, read])
+}
+
+fn normal_usage(meter: &Value, end: &Value) -> Result<u64> {
+    ensure!(
+        meter.get("terminal_source").is_none()
+            && meter.get("model").is_none()
+            && end["model_source"] == "assistant"
+    );
+    let messages = meter["observations"].as_array().context("缺少作者消息")?;
+    let counts = &meter["counts"];
+    let count = |key: &str| {
+        counts[key]
+            .as_u64()
+            .filter(|n| *n < 1_048_576)
+            .context("事件计数无效")
+    };
+    let assistant = count("assistant")?;
+    let system = count("system")?;
+    ensure!(
+        (1..=128).contains(&messages.len())
+            && counts["duplicate"] == 0
+            && counts["other"] == 0
+            && count("missing_message")? <= system
+            && count("missing_id")? <= system
+            && count("missing_usage")? <= system
+            && messages.len() as u64 + count("invalid_usage")? <= assistant
+            && end["turns"] == assistant + count("user")? + 1
+    );
+    let mut seen = BTreeSet::new();
+    let mut previous = end["started_ns"].as_u64().context("缺少作者启动时间")?;
+    let ended = end["ended_ns"].as_u64().context("缺少作者退出时间")?;
+    let mut totals = [0; 4];
+    for message in messages {
+        let at = message["observed_ns"].as_u64().context("缺少消息时间")?;
+        ensure!(
+            message["type"] == "assistant"
+                && message["source"] == "message.usage"
+                && seen.insert(sha256(&message["message_id_sha256"])?)
+                && previous <= at
+                && at <= ended
+        );
+        previous = at;
+        for (sum, n) in totals.iter_mut().zip(message_usage(&message["usage"])?) {
+            *sum += n;
+        }
+    }
+    ensure!(totals == message_usage(&meter["usage"])?);
+    Ok(totals[0] + totals[1])
+}
+
+fn leader_usage(lab: &Lab, vault: &Path) -> Result<Usage> {
     let turn: Turn = serde_json::from_slice(&bytes(&vault.join("usage.json"))?)?;
     let u = turn.usage;
     ensure!(
@@ -277,7 +363,61 @@ fn leader_usage(lab: &Lab, vault: &Path) -> Result<u64> {
             && u.input_tokens < 1_000_000_000_000
             && (1..1_000_000_000_000).contains(&u.output_tokens)
     );
-    Ok(u.input_tokens + u.output_tokens)
+    Ok(u)
+}
+
+fn original_target(repo: &Path, vault: &Path, bridge: &Value) -> Result<Value> {
+    let info = fs::symlink_metadata(repo.join("units.py"))?;
+    let issued = record(&vault.join("permit.json"))?;
+    ensure!(
+        bridge["invocation_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+            && issued["dev"] == info.dev()
+            && issued["ino"] == info.ino()
+            && issued["baseline_mtime_ns"] == info.mtime() * 1_000_000_000 + info.mtime_nsec()
+    );
+    Ok(issued)
+}
+
+fn check_timing(lab: &Lab, first: &Value, last: &Value, bridge: &Value, end: &Value) -> Result<()> {
+    let (operation, call) = lab.ids();
+    let (start, finish): (i64, Option<i64>) = lab.db.query_row(
+        "SELECT start / 1000, end / 1000 FROM calls
+         WHERE operation=?1 AND call=?2 AND role='delegate' AND reserved=200000
+         AND ((exit IS NULL AND end IS NULL) OR (exit=1 AND end IS NOT NULL))",
+        [operation, call],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let vault = lab.path.join("vault");
+    ensure!(
+        absent(&vault, &["cancel"])
+            || (finish.is_some() && bytes(&vault.join("cancel"))?.is_empty())
+    );
+    let bridge_ms = |key: &str| -> Result<i64> {
+        let iso = bridge[key].as_str().context("缺少桥接时间")?;
+        Ok(lab.db.query_row(
+            "SELECT CAST(round(unixepoch(?1,'subsec') * 1000) AS INTEGER)
+             WHERE strftime('%Y-%m-%dT%H:%M:%fZ', ?1) = ?1",
+            [iso],
+            |r| r.get(0),
+        )?)
+    };
+    let rack_ms = |event: &Value| -> Result<i64> {
+        Ok((event["at"].as_f64().context("缺少主控时间")? * 1000.).round() as i64)
+    };
+    let ordered = [
+        start,
+        rack_ms(first)?,
+        bridge_ms("started_at")?,
+        end["started_ns"].as_i64().context("缺少作者启动时间")? / 1_000_000,
+        end["ended_ns"].as_i64().context("缺少作者退出时间")? / 1_000_000,
+        bridge_ms("completed_at")?,
+        rack_ms(last)?,
+        finish.unwrap_or_else(|| (now() / 1000) as i64),
+    ];
+    ensure!(ordered.is_sorted());
+    Ok(())
 }
 
 fn stage(lab: &Lab, vault: &Path, permit: &str) -> Result<Stage> {
@@ -313,18 +453,8 @@ fn stage(lab: &Lab, vault: &Path, permit: &str) -> Result<Stage> {
             && bridge["task_label"] == format!("sl324-{}", lab.job.to_lowercase())
     );
     if untouched {
-        use std::os::unix::fs::MetadataExt;
-        let info = fs::symlink_metadata(repo.join("units.py"))?;
-        let issued = record(&vault.join("permit.json"))?;
-        ensure!(
-            bridge["error_code"] == "TIMEOUT"
-                && bridge["invocation_id"]
-                    .as_str()
-                    .is_some_and(|id| !id.is_empty())
-                && issued["dev"] == info.dev()
-                && issued["ino"] == info.ino()
-                && issued["baseline_mtime_ns"] == info.mtime() * 1_000_000_000 + info.mtime_nsec()
-        );
+        ensure!(bridge["error_code"] == "TIMEOUT");
+        original_target(&repo, vault, &bridge)?;
         return Ok(Stage::BridgeTimeoutBeforeWorker);
     }
     ensure!(bytes(&vault.join("used"))? == permit.as_bytes());
@@ -352,6 +482,37 @@ fn stage(lab: &Lab, vault: &Path, permit: &str) -> Result<Stage> {
             && (end["exit"] == -9 || end["exit"] == 0)
     );
     match end["error"].as_str() {
+        Some("candidate_mismatch") => {
+            ensure!(
+                !changed
+                    && error.error == "no_diff"
+                    && end["exit"] == 0
+                    && last["problem"] == "INCOMPLETE"
+                    && bridge["error_code"] == "PROCESS_FAILED"
+                    && bridge.get("changed_files").is_none()
+            );
+            let issued = original_target(&repo, vault, &bridge)?;
+            let public = repo.join("check.py");
+            let info = fs::symlink_metadata(&public)?;
+            ensure!(
+                issued["contract_ref"] == digest(&bytes(&vault.join("contract.json"))?)
+                    && issued["public_ref"] == digest(&bytes(&public)?)
+                    && issued["public_dev"] == info.dev()
+                    && issued["public_ino"] == info.ino()
+                    && issued["public_mtime_ns"]
+                        == info.mtime() * 1_000_000_000 + info.mtime_nsec()
+                    && issued["public_ctime_ns"]
+                        == info.ctime() * 1_000_000_000 + info.ctime_nsec()
+                    && end["ended_ns"].as_u64().context("缺少作者退出时间")? / 1_000_000_000
+                        < issued["expires"].as_u64().context("缺少许可期限")?
+            );
+            ensure!(start["requested_model"] == end["requested_model"]);
+            for key in ["policy_ref", "prompt_sha256", "system_prompt_sha256"] {
+                ensure!(sha256(&start[key])? == end[key]);
+            }
+            check_timing(lab, &first, &last, &bridge, &end)?;
+            return Ok(Stage::WorkerNoChange);
+        }
         Some("revoked") if bytes(&vault.join("cancel"))?.is_empty() => {
             return Ok(Stage::WorkerInterrupted);
         }

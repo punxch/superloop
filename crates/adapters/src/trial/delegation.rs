@@ -73,6 +73,8 @@ impl Lab {
             self.register("extensions/phase3-24d/delegate.py")?;
             self.register("extensions/pilot/delegate.py")?;
             self.register("extensions/pilot/author.py")?;
+            self.register(B_SCOPE)?;
+            self.register(B_EDITOR)?;
             self.register("extensions/pilot/bridge.mjs")?;
         }
         let p = self.call("buddy", "probe", Value::Null)?;

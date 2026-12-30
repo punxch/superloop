@@ -6,6 +6,7 @@ use std::process::{Command as Process, Stdio};
 use std::time::{Duration, Instant};
 
 mod failure;
+pub(super) mod reconcile;
 #[cfg(all(test, target_os = "macos"))]
 mod tests;
 
@@ -70,7 +71,7 @@ pub(super) fn run(
         .env("PATH", "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin")
         .env("HOME", "/var/empty")
         .env("LANG", "en_US.UTF-8");
-    if script.ends_with("codex_actor.py") {
+    if script.ends_with("codex_actor.py") || script.ends_with(B_SCOPE) {
         p.env("HOME", std::env::var_os("HOME").context("缺少登录目录")?);
     }
     let mut child = p
@@ -131,7 +132,10 @@ impl Lab {
         request: Value,
     ) -> Result<Option<Value>> {
         let implementation = match (self.step.is_some(), script) {
-            (true, "buddy" | "delegate") => self.root.join("extensions/pilot/author.py"),
+            (true, "buddy" | "delegate") => self.root.join(B_EDITOR),
+            (true, "codex_actor") if action == "scope" && self.state.mode == Some(Mode::B) => {
+                self.root.join(B_SCOPE)
+            }
             (true, "codex_actor" | "verifier") => {
                 self.root.join(format!("extensions/phase3-24d/{script}.py"))
             }
