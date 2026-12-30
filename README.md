@@ -10,6 +10,8 @@ Superloop 在本机调度 AI 开发任务。监督器把请求写入 SQLite 队�
 
 [工单 #6 的离线迁移验证](design/17-pilot-migration.md)覆盖 20 个停机窗口。试验格式 2 只供历史查询，发行版继续使用格式 1。回退从原备份恢复。
 
+[工单 #7 的桌面权限离线复核](design/18-workbuddy-isolation.md)保留同账户越权记录。独立桌面实际进程与控制接口仍缺证据，WorkBuddy 直连保持关闭。
+
 [路线图](ROADMAP.md) · [设计目录](design/README.md) · [术语表](GLOSSARY.md) · [试用指南](packaging/GUIDE.md)
 
 ## 从源码构建
