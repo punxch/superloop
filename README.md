@@ -24,6 +24,8 @@ Superloop 在本机调度 AI 开发任务。监督器把请求写入 SQLite 队�
 
 [工单 #13 的写回边界演练](design/24-writeback-simulation.md)在独立 Git 副本中复测并撤回 10 份已验收补丁。正式仓库写回仍未获准。写回、提交、推送、合并与部署分别授权。
 
+[工单 #14 的入站 MCP 离线预检](design/25-inbound-preflight.md)覆盖模拟身份与命令限制、原包 CLI 收件去重和只读回退。入站服务保持关闭，真实客户端身份与服务权限尚未验证。
+
 [路线图](ROADMAP.md) · [设计目录](design/README.md) · [术语表](GLOSSARY.md) · [试用指南](packaging/GUIDE.md)
 
 ## 从源码构建
