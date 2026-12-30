@@ -16,6 +16,8 @@ Superloop 在本机调度 AI 开发任务。监督器把请求写入 SQLite 队�
 
 [工单 #9 的提示修复](design/20-workbuddy-prompts.md)在源码中区分格式错误与窗口无效，整批拒绝时标明出错项、步骤和字段。已离线复验，尚未更新发行包或验证实际桌面显示。
 
+[工单 #10 的工程隔离模拟](design/21-project-isolation.md)用五类登记临时工程复验 A、B 的 10 组历史交付。补丁均在独立副本复测并撤回。真实工程仍未授权。
+
 [路线图](ROADMAP.md) · [设计目录](design/README.md) · [术语表](GLOSSARY.md) · [试用指南](packaging/GUIDE.md)
 
 ## 从源码构建
