@@ -335,6 +335,83 @@ def backup_and_stale(harness, g):
     harness.count(g, "item/stale-store-current-node-conflict")
 
 
+def multi_generation(harness, g):
+    arb = DurableArbiter(harness, "log-multigen")
+    installation, site1, _, _ = arb.enroll("log-multigen")
+    row2 = commit(harness, arb, g, installation, "log-multigen-2")
+    site2, binding2 = arb.prepare_handover(installation, "log-multigen-b")
+    restarted = DurableArbiter(harness, "log-multigen-restart1", arb.store)
+    row3 = record(installation, 3, "log-multigen-h1", generation=2)
+    result, = harness.run_workers(restarted, g, [dict(
+        site=site1, old=row2, new=row3, next_binding=binding2)])
+    assert result["decision"] == "appended", result
+    again = DurableArbiter(harness, "log-multigen-restart2", restarted.store)
+    harness.check(again, installation, site2, group=g, expect="current", expect_held=False)
+    harness.check(again, installation, site1, group=g, expect="stale", expect_held=False)
+    assert not again.is_held(installation)
+    assert harness.blocked(again, g, installation, site1, row3,
+                           "multigen-old") == "revoked"
+    row4 = commit(harness, again, g, installation, "log-multigen-4")
+    site3, binding3 = again.prepare_handover(installation, "log-multigen-c")
+    third = DurableArbiter(harness, "log-multigen-restart3", again.store)
+    row5 = record(installation, 5, "log-multigen-h2", generation=3)
+    result, = harness.run_workers(third, g, [dict(
+        site=site2, old=row4, new=row5, next_binding=binding3)])
+    assert result["decision"] == "appended", result
+    fourth = DurableArbiter(harness, "log-multigen-restart4", third.store)
+    harness.check(fourth, installation, site3, group=g, expect="current", expect_held=False)
+    harness.check(fourth, installation, site2, group=g, expect="stale", expect_held=False)
+    harness.check(fourth, installation, site1, group=g, expect="stale", expect_held=True)
+    assert not fourth.is_held(installation)
+    row6 = commit(harness, fourth, g, installation, "log-multigen-6")
+    fifth = DurableArbiter(harness, "log-multigen-restart5", fourth.store)
+    harness.check(fifth, installation, site3, group=g, expect="current", expect_held=False)
+    state = fifth.states[installation]
+    assert [row["sequence"] for row in state["rows"]] == [1, 2, 3, 4, 5, 6]
+    assert state["binding"]["generation"] == 3 and len(state["certs"]) == 2
+    assert state["rows"][-1] == row6
+    assert harness.blocked(fifth, g, installation, site1, row3,
+                           "multigen-replay") == "revoked"
+    harness.check(fifth, installation, site3, group=g, expect="current", expect_held=False)
+    harness.count(g, "item/two-generations-across-restarts")
+
+
+def forked_backup(harness, g):
+    base = DurableArbiter(harness, "log-fork")
+    installation, site_a, _, _ = base.enroll("log-fork")
+    commit(harness, base, g, installation, "log-fork-2")
+    backup = clone_store(harness, base.store, "log-fork-backup")
+    store_a = clone_store(harness, backup, "log-fork-a")
+    store_b = clone_store(harness, backup, "log-fork-b")
+    site_b = harness.clone_site(site_a, "log-fork-site-b")
+    arb_a = DurableArbiter(harness, "log-fork-arb-a", store_a)
+    arb_b = DurableArbiter(harness, "log-fork-arb-b", store_b)
+    arb_b.states[installation]["active_site"] = site_b
+    row3_a = commit(harness, arb_a, g, installation, "log-fork-a-3")
+    row3_b = commit(harness, arb_b, g, installation, "log-fork-b-3")
+    assert row3_a != row3_b
+    harness.check(arb_a, installation, site_a, group=g, expect="current", expect_held=False)
+    harness.check(arb_b, installation, site_b, group=g, expect="current", expect_held=False)
+    harness.check(arb_b, installation, site_a, group=g, expect="conflict", expect_held=False)
+    harness.check(arb_a, installation, site_b, group=g, expect="conflict", expect_held=False)
+    assert arb_a.is_held(installation) and arb_b.is_held(installation)
+    for coord, own, before_row, label in ((arb_a, site_a, row3_a, "a"),
+                                          (arb_b, site_b, row3_b, "b")):
+        assert coord.states[installation]["rows"][-1] == before_row
+        before = inventory(own)
+        harness.check(coord, installation, own, group=g, expect="current", expect_held=True)
+        assert harness.blocked(coord, g, installation, own, before_row,
+                               "fork-" + label) == "held"
+        assert inventory(own) == before
+        reopened = DurableArbiter(harness, "log-fork-" + label + "-reopen",
+                                  store_a if label == "a" else store_b)
+        assert reopened.is_held(installation)
+        harness.check(reopened, installation, own, group=g,
+                      expect="current", expect_held=True)
+        assert reopened.states[installation]["rows"][-1] == before_row
+    harness.count(g, "item/forked-backup-both-isolated")
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--deadline", type=int, required=True)
@@ -369,6 +446,8 @@ def main():
         crash_before_save(harness, "3-crash-window")
         broken_journal(harness, "4-broken-journal")
         backup_and_stale(harness, "5-backup-stale")
+        multi_generation(harness, "6-multi-generation")
+        forked_backup(harness, "7-forked-backup")
         for group in sorted(harness.groups):
             print(group, dict(sorted(harness.groups[group].items())), flush=True)
         print("Finished", harness.serial, "checks and",
