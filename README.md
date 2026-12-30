@@ -6,7 +6,9 @@ Superloop 在本机调度 AI 开发任务。监督器把请求写入 SQLite 队�
 
 [两时段配对验收](design/13-pilot-paired.md)中，+4.1 首试交付 10/10，两个正常窗口均可恢复回退。+3 的 Web B 无改动，原双侧验收未通过。[离线复核](design/14-pilot-quarantine.md)保留了 +4.1 原包隔离后无法恢复的记录。+4.2 可在核对异常关闭证据后恢复同一窗口并退至首版只读查询，隔离继续有效。试用限独立安装和可丢弃的工程副本，隔离后停止派发并保留现场。
 
-[当前工单 #2](https://github.com/punxch/superloop/issues/2) · [路线图](ROADMAP.md) · [设计目录](design/README.md) · [术语表](GLOSSARY.md) · [试用指南](packaging/GUIDE.md)
+[工单 #5 的单执行位验证](design/16-pilot-concurrency.md)覆盖两个客户端并发收件、重复请求和取消交错。多任务并行写入仍关闭。[工单 #2](https://github.com/punxch/superloop/issues/2) 保留四笔历史预留，等待可信终态。
+
+[路线图](ROADMAP.md) · [设计目录](design/README.md) · [术语表](GLOSSARY.md) · [试用指南](packaging/GUIDE.md)
 
 ## 从源码构建
 

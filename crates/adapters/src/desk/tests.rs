@@ -342,6 +342,121 @@ fn q05() {
     );
 }
 
+#[test]
+fn two_sessions_resolve_controls_in_commit_order() -> Result<()> {
+    for (first, second, accepted, late, phase) in [
+        ("pause", "cancel", "已暂停", "控制版本冲突", Phase::Paused),
+        ("cancel", "pause", "已取消", "原终态不变", Phase::Cancelled),
+    ] {
+        let mut l = new();
+        let original = l.cmd("add", submit("甲"));
+        assert_eq!(l.cmd("add", submit("甲")), original);
+        let winner = l.cmd(first, ctrl("J001", 1, first));
+        assert_eq!(winner.result, accepted);
+        assert_eq!(winner.version, Some(2));
+        assert_eq!(l.job().phase, phase);
+        let before = json!(l.s.book.jobs);
+        assert_eq!(l.cmd(first, ctrl("J001", 1, first)), winner);
+        assert_eq!(l.cmd(first, ctrl("J001", 1, second)).result, "请求冲突");
+        assert_eq!(l.cmd(second, ctrl("J001", 1, second)).result, late);
+        assert_eq!(json!(l.s.book.jobs), before);
+        assert!(l.s.book.ready.is_empty() && l.s.book.active.is_none());
+        let counts = l.s.db.query_row(
+            "SELECT count(*),count(DISTINCT session),sum(request=?1),
+             (SELECT count(*) FROM requests),(SELECT count(*) FROM attempts) FROM deliveries",
+            [first],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+        assert_eq!(counts, (6_i64, 2_i64, 3_i64, 3_i64, 0_i64));
+    }
+    Ok(())
+}
+
+#[test]
+fn paused_handoff_requires_resume_and_cannot_replace_a_running_final_step() {
+    let mut l = new();
+    l.cmd("a", submit("甲"));
+    l.cmd("pause", ctrl("J001", 1, "pause"));
+    l.cmd("b", submit("乙"));
+    l.cmd("switch", ctrl("J001", 2, "switch"));
+    assert_eq!(l.job().next, Some(Mode::B));
+    assert_eq!(l.job().phase, Phase::Paused);
+    assert_eq!(l.s.book.ready, ["J002"]);
+    let stale = l.cmd("stale", ctrl("J001", 2, "resume"));
+    assert_eq!(stale.result, "控制版本冲突");
+    l.cmd("resume", ctrl("J001", 3, "resume"));
+    assert_eq!(l.s.book.ready, ["J002", "J001"]);
+    l.claim();
+    assert!(l.s.book.claim("window", &l.tools).is_none());
+    l.verify();
+    l.done(false);
+    l.claim();
+    assert_eq!(l.job().mode, Some(Mode::B));
+    assert!(l.job().last_step);
+    let mut handoff = ctrl("J001", l.job().control, "pause_and_switch");
+    handoff["next"] = json!("A");
+    let before = json!(l.s.book.jobs);
+    assert_eq!(l.cmd("late", handoff).result, "控制被拒");
+    assert_eq!(json!(l.s.book.jobs), before);
+}
+
+#[test]
+fn late_finish_settles_once_and_cannot_advance_the_next_run() -> Result<()> {
+    let mut l = new();
+    l.cmd("a", submit("甲"));
+    let old = l.claim();
+    l.verify();
+    l.cmd("b", submit("乙"));
+    assert_eq!(
+        l.cmd("c", ctrl("J001", l.job().control, "cancel")).result,
+        "取消中"
+    );
+    assert!(l.s.book.claim("window", &l.tools).is_none());
+    let late = json!({"run":old,"status":"pass","tokens":7});
+    let mut next = l.s.book.clone();
+    finish_in(&mut next, &late, l._dir.path())?;
+    l.s.commit("finish", late.clone(), next)?;
+    assert_eq!(l.job().phase, Phase::Cancelled);
+    assert_eq!(l.job().accepted, 0);
+    assert_eq!(l.s.book.jobs["J001"].tokens, 7);
+    assert!(finish_in(&mut l.s.book, &late, l._dir.path()).is_err());
+    let current = l.claim();
+    let before = json!(l.s.book);
+    assert!(l.s.book.progress(&old, Phase::Reviewing, None).is_err());
+    assert!(finish_in(&mut l.s.book, &late, l._dir.path()).is_err());
+    assert_eq!(json!(l.s.book), before);
+    l.verify();
+    l.done(false);
+    let reply = l.cmd("late", ctrl("J002", 1, "cancel"));
+    assert_eq!(reply.receipt, Some(format!("OK-{current}")));
+    assert!(reply.result.contains("过期"));
+    assert_eq!(l.s.book.jobs["J001"].tokens, 7);
+    let jobs: String = l.s.db.query_row(
+        "SELECT group_concat(job) FROM receipts JOIN proofs USING(job)",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(jobs, "J002");
+    Ok(())
+}
+
+#[test]
+fn pilot_keeps_the_single_session_and_control_boundary() {
+    for (session, action, allowed) in [
+        ("pilot", "pause", true),
+        ("channel2", "pause", false),
+        ("pilot", "switch", false),
+        ("pilot", "pause_and_switch", false),
+    ] {
+        let request = serde_json::from_value(json!({
+            "protocol_version":1,"window":"window","request_id":"cmd","session":session,
+            "op":ctrl("J001", 1, action)
+        }))
+        .unwrap();
+        assert_eq!(pilot::allowed(&request), allowed);
+    }
+}
+
 fn archive() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../archive/phase3-24d")
 }

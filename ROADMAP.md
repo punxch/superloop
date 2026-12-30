@@ -10,7 +10,7 @@
 
 [作者写入修复与五轮复测](design/12-pilot-writer-recovery.md)覆盖 105 次真实尝试。+4.1 交付 52/52，+3 交付 52/53。25 对 B 合计节省 500,832 token（19.28%），耗时缩短 9.80%。第四轮 +3 首试失败，该隔离窗口仍保留。
 
-继续跳过 WorkBuddy 桌面直连。真实工程未开放。多日常驻、并发和跨格式迁移仍未验证。
+[并发与隔离离线验收](design/16-pilot-concurrency.md)验证了同一入口的双客户端收件、控制冲突和单执行位串行调度。不同会话标识与换人只在监督器事务层验证。多任务并行执行仍关闭。多日常驻和跨格式迁移未验证。继续跳过 WorkBuddy 桌面直连，真实工程未开放。
 
 遇到同一任务有多种结果时，先查 [06 的状态与并发规则](design/06-unified-core.md#5-状态与并发规则)。收件去重、复核和验收证据按 [07 的接口契约](design/07-contracts.md)核对。各批次用 [08 的联合验收场景](design/08-migration.md#4-联合验收的关键反例)判定是否通过。
 
@@ -48,7 +48,8 @@
 | 范围 | 跟踪项 |
 |---|---|
 | 暂缓的长期验证 | [#3 H06 单窗连续至少两小时](https://github.com/punxch/superloop/issues/3) · [#4 跨多日运行](https://github.com/punxch/superloop/issues/4)。日常短测仅验证局部行为，不能拼接为长期通过证据。 |
-| 未排期的可靠性验证 | [#5 并发与隔离](https://github.com/punxch/superloop/issues/5) · [#6 跨格式迁移](https://github.com/punxch/superloop/issues/6) |
+| 单执行位离线验证 | [#5 并发与隔离](https://github.com/punxch/superloop/issues/5) · [两窗结果与覆盖边界](design/16-pilot-concurrency.md) |
+| 未排期的可靠性验证 | [#6 跨格式迁移](https://github.com/punxch/superloop/issues/6) |
 | 暂缓的 WorkBuddy 桌面验证 | [#7 权限隔离](https://github.com/punxch/superloop/issues/7) · [#8 A/B 派单与查单](https://github.com/punxch/superloop/issues/8) · [#9 拒绝原因和作者提示](https://github.com/punxch/superloop/issues/9) |
 | 需另行授权 | [#10 真实工程隔离试点](https://github.com/punxch/superloop/issues/10) · [#13 正式仓库写回](https://github.com/punxch/superloop/issues/13) |
 | 暂缓的能力 | [#11 主动通知](https://github.com/punxch/superloop/issues/11) · [#12 登录自启](https://github.com/punxch/superloop/issues/12) · [#14 入站 MCP](https://github.com/punxch/superloop/issues/14) · [#15 可选执行器](https://github.com/punxch/superloop/issues/15) |
