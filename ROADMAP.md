@@ -52,7 +52,7 @@
 | 暂缓的长期验证 | [#3 H06 单窗连续至少两小时](https://github.com/punxch/superloop/issues/3) · [#4 跨多日运行](https://github.com/punxch/superloop/issues/4)。日常短测仅验证局部行为，不能拼接为长期通过证据。 |
 | 单执行位离线验证 | [#5 并发与隔离](https://github.com/punxch/superloop/issues/5) · [两窗结果与覆盖边界](design/16-pilot-concurrency.md) |
 | 历史数据离线验证 | [#6 跨格式迁移](https://github.com/punxch/superloop/issues/6) · [格式差异、故障记录与回退范围](design/17-pilot-migration.md) |
-| WorkBuddy 权限隔离 | [#7 离线验证与交接](design/18-workbuddy-isolation.md#当前状态与交接)已覆盖独立收件、重启、并发追加和节点回退。独立历史同时回退仍可能漏检。现有安装位置不满足隔离前提，[实际进程与控制接口](https://github.com/punxch/superloop/issues/7)待专项授权。 |
+| WorkBuddy 权限隔离 | [#7 离线验证与交接](design/18-workbuddy-isolation.md#当前状态与交接)已覆盖独立收件、重启、并发追加、节点回退、独立历史备份恢复、冲突及节点交接离线核对。单个离线协调进程是独立最新依据，实际灾备与权限未证，#7 保持开启。[实际进程与控制接口](https://github.com/punxch/superloop/issues/7)待专项授权。 |
 | WorkBuddy 派单与查单 | [#8 离线回放](design/19-workbuddy-orders.md)已完成。[实际桌面新派、换会话查单与回读](https://github.com/punxch/superloop/issues/8)待 #7 通过并获专项授权。 |
 | WorkBuddy 拒绝原因与作者提示 | [#9 源码修复与离线复验](design/20-workbuddy-prompts.md)已覆盖分类提示、业务拒绝定位、作者提示及拒绝文件单独归档。四类拒绝及重启窗口均完成整窗恢复和实际回退。[实际桌面显示](https://github.com/punxch/superloop/issues/9)待 #7 通过并单独获准。 |
 | 工程隔离 | [#10 离线模拟](design/21-project-isolation.md)覆盖五类登记临时工程的 A、B 和故障拒绝。[真实工程试点](https://github.com/punxch/superloop/issues/10)仍需另行授权。 |
