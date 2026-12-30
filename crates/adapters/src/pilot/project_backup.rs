@@ -19,7 +19,7 @@ struct Evidence {
     files: BTreeMap<String, String>,
 }
 
-fn id(value: &str, prefix: char) -> bool {
+pub(super) fn id(value: &str, prefix: char) -> bool {
     value.len() == 11
         && value.starts_with(prefix)
         && value.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -39,7 +39,33 @@ fn journal(db: &Connection, sql: &str, expected: &Value) -> Result<()> {
     Ok(())
 }
 
-fn component_calls(
+pub(super) fn verify_journal(db: &Connection, evidence: &Value) -> Result<()> {
+    let records = observed_calls(evidence)?;
+    journal(
+        db,
+        "SELECT data FROM events ORDER BY rowid",
+        &evidence["events"],
+    )?;
+    journal(
+        db,
+        "SELECT data FROM observations ORDER BY rowid",
+        &evidence["observations"],
+    )?;
+    journal(
+        db,
+        "SELECT json_object('candidate',candidate,'contract',contract,'verification',verification) FROM proof WHERE slot=1",
+        &evidence["proofs"],
+    )?;
+    journal(
+        db,
+        "SELECT json_quote(job) FROM trial_receipt WHERE slot=1",
+        &evidence["trial_receipts"],
+    )?;
+    ensure!(calls(db)? == json!(records), "组件调用账与证据不符");
+    Ok(())
+}
+
+pub(super) fn component_calls(
     live: Option<&Path>,
     run: &str,
     evidence: &Value,
@@ -49,27 +75,7 @@ fn component_calls(
     let records = observed_calls(evidence)?;
     if let Some(root) = live {
         let db = stopped_db(&root.join(run).join("vault/supervisor.sqlite3"))?;
-        journal(
-            &db,
-            "SELECT data FROM events ORDER BY rowid",
-            &evidence["events"],
-        )?;
-        journal(
-            &db,
-            "SELECT data FROM observations ORDER BY rowid",
-            &evidence["observations"],
-        )?;
-        journal(
-            &db,
-            "SELECT json_object('candidate',candidate,'contract',contract,'verification',verification) FROM proof WHERE slot=1",
-            &evidence["proofs"],
-        )?;
-        journal(
-            &db,
-            "SELECT json_quote(job) FROM trial_receipt WHERE slot=1",
-            &evidence["trial_receipts"],
-        )?;
-        ensure!(calls(&db)? == json!(records), "组件调用账与证据不符");
+        verify_journal(&db, evidence)?;
     }
     let writer = if mode == Mode::A {
         "author"
@@ -545,12 +551,22 @@ mod tests {
             super::super::tests::close(&temp, store)?;
             let backup = TempDir::new()?;
             let out = backup.path().canonicalize()?;
-            let info = build(&dir, &runs, "pilot", &out, None)?;
+            let info = build(&dir, &runs, "pilot", &out, None, false)?;
             let database = runs.join(format!("{batch}-{alias}-S1-T1/vault/supervisor.sqlite3"));
             Connection::open(database)?
                 .execute("UPDATE calls SET actual=actual+1 WHERE rowid=1", [])?;
             let other = TempDir::new()?;
-            assert!(build(&dir, &runs, "pilot", &other.path().canonicalize()?, None).is_err());
+            assert!(
+                build(
+                    &dir,
+                    &runs,
+                    "pilot",
+                    &other.path().canonicalize()?,
+                    None,
+                    false
+                )
+                .is_err()
+            );
             temp.close()?;
             let restored = TempDir::new()?;
             let dst = restored.path().canonicalize()?;

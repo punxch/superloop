@@ -357,7 +357,7 @@ fn activate(v: &str) -> Result<Value> {
     save(&base.join("control.json"), &ctl)?;
     Ok(json!(ctl))
 }
-fn archived(base: &Path, w: &str, action: &str) -> Result<Value> {
+fn archived(base: &Path, w: &str, action: &str, fault: bool) -> Result<Value> {
     ensure!(
         w.len() == 11 && w.starts_with('P') && w.bytes().all(|c| c.is_ascii_alphanumeric()),
         "无效窗口号"
@@ -370,21 +370,46 @@ fn archived(base: &Path, w: &str, action: &str) -> Result<Value> {
     let pin = base.join("pins").join(format!("{w}.json"));
     let original = backups.join(w);
     let copy = restored.join(w);
-    if action == "backup" && !original.try_exists()? {
+    let exists = original.try_exists()?;
+    if action == "backup" && (!exists || fault) {
         let dir = window(base, w)?;
-        let seal = guard::closed(&dir, w)?;
         let stage = tempfile::tempdir_in(&backups)?;
-        let result = backup::create(&dir, w, stage.path())?;
-        ensure!(
-            result["seq"] == seal["seq"] && seal == guard::closed(&dir, w)?,
-            "备份时原库发生变化"
-        );
-        save(&pin, &result)?;
-        fs::rename(stage.path(), &original)?;
-        File::open(&backups)?.sync_all()?;
-        return Ok(result);
+        let result = if fault {
+            let state = control(base)?;
+            ensure!(
+                state.phase == Phase::Quarantined
+                    && state.window.as_deref() == Some(w)
+                    && state.owner == 0
+                    && package::check(true)? == state.manifest
+                    && read(&dir.join("binding.json"))?["manifest"] == state.manifest
+            );
+            guard::verify_paths(&dir, w)?;
+            let source = backup::create_fault(&dir, w, stage.path())?;
+            guard::fault(&dir, w, &source)?;
+            if exists || pin.try_exists()? {
+                ensure!(read(&pin)? == source, "隔离原件与登记备份不符");
+            }
+            source
+        } else {
+            let seal = guard::closed(&dir, w)?;
+            let result = backup::create(&dir, w, stage.path())?;
+            ensure!(
+                result["seq"] == seal["seq"] && seal == guard::closed(&dir, w)?,
+                "备份时原库发生变化"
+            );
+            result
+        };
+        if !exists {
+            save(&pin, &result)?;
+            fs::rename(stage.path(), &original)?;
+            File::open(&backups)?.sync_all()?;
+            return Ok(result);
+        }
     }
     let expected = read(&pin).context("缺少可信备份记录")?;
+    if fault {
+        guard::fault(&window(base, w)?, w, &expected)?;
+    }
     let digest = expected["sha256"].as_str().context("备份摘要无效")?;
     let prior = action == "restored" || (action == "restore" && copy.try_exists()?);
     let src = if prior { &copy } else { &original };
@@ -444,10 +469,10 @@ fn manage(args: &[&str]) -> Result<Value> {
                 state.phase != Phase::Running,
                 "先运行 pilot stop 并等待退出"
             );
-            ensure!(
-                state.phase != Phase::Quarantined,
-                "执行位已隔离，须先人工核对在途写入"
-            );
+            if state.phase == Phase::Quarantined {
+                let _slot = lock(&Path::new(RUNS).join("slot"))?;
+                return switch::prepare_fault(&base, &state, w);
+            }
             let dir = window(&base, w)?;
             let seal = guard::closed(&dir, w)?;
             state.phase = Phase::RolledBack;
@@ -459,7 +484,15 @@ fn manage(args: &[&str]) -> Result<Value> {
                 *act == "restored" || state.phase != Phase::Running,
                 "先停止派发并确认进程退出"
             );
-            archived(&base, w, act)
+            let _slot = (*act == "backup" && state.phase == Phase::Quarantined)
+                .then(|| lock(&Path::new(RUNS).join("slot")))
+                .transpose()?;
+            archived(
+                &base,
+                w,
+                act,
+                state.phase == Phase::Quarantined && state.window.as_deref() == Some(*w),
+            )
         }
         _ => bail!(HELP),
     }

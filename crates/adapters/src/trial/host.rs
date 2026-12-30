@@ -71,7 +71,11 @@ pub(super) fn run(
         .env("PATH", "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin")
         .env("HOME", "/var/empty")
         .env("LANG", "en_US.UTF-8");
-    if script.ends_with("codex_actor.py") || script.ends_with(B_SCOPE) {
+    if script.ends_with("codex_actor.py")
+        || script.ends_with(B_SCOPE)
+        || (script.ends_with(A_DIRECT)
+            && matches!(action, "scope" | "author" | "review" | "rereview"))
+    {
         p.env("HOME", std::env::var_os("HOME").context("缺少登录目录")?);
     }
     let mut child = p
@@ -132,6 +136,12 @@ impl Lab {
         request: Value,
     ) -> Result<Option<Value>> {
         let implementation = match (self.step.is_some(), script) {
+            (true, "grant") if action == "write" && self.state.mode == Some(Mode::A) => {
+                self.root.join(A_DIRECT)
+            }
+            (true, "codex_actor") if self.state.mode == Some(Mode::A) && action != "probe" => {
+                self.root.join(A_DIRECT)
+            }
             (true, "buddy" | "delegate") => self.root.join(B_EDITOR),
             (true, "codex_actor") if action == "scope" && self.state.mode == Some(Mode::B) => {
                 self.root.join(B_SCOPE)
@@ -152,6 +162,19 @@ impl Lab {
         let start = now();
         let verifying = self.step.is_some() && script == "verifier" && action == "verify";
         let cancel = self.path.join("vault/cancel");
+        let direct_write = action == "write" && implementation.ends_with(A_DIRECT);
+        let writer_records = [
+            ("start_ref", dir.join("vault/direct-started.json")),
+            ("end_ref", dir.join("vault/direct-ended.json")),
+        ];
+        if direct_write {
+            ensure!(
+                writer_records.iter().all(|(_, p)| p
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)),
+                "A 写入凭据已存在，拒绝复用"
+            );
+        }
         ensure!(
             (verifying || !cancel.try_exists()?) && !self.state.cancelled && !self.state.frozen
         );
@@ -234,6 +257,15 @@ impl Lab {
             ],
         )?;
         let mut evidence = body.clone();
+        if direct_write && code != 0 {
+            // Pin both records in the original observation. Never assign a second
+            // model charge to the local grant, even if its child was interrupted.
+            for (key, path) in writer_records {
+                if let Ok(bytes) = failure::bytes(&path) {
+                    evidence[key] = json!(digest(&bytes));
+                }
+            }
+        }
         if let Some(content) = evidence.as_object_mut().and_then(|v| v.remove("content")) {
             evidence["content_ref"] =
                 json!(digest(content.as_str().context("生成内容无效")?.as_bytes()));

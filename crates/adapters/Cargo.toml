@@ -15,3 +15,8 @@ anyhow.workspace = true
 serde.workspace = true
 sha2 = "0.10"
 rustix = { version = "1.1", features = ["process","fs"] }
+
+[[test]]
+name = "pilot_multi_replay"
+path = "tests/pilot_multi_replay.rs"
+harness = false

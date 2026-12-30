@@ -13,6 +13,8 @@ use std::{
 use superloop_app::desk::{Book, Flight};
 use superloop_contracts::desk::identifier;
 
+#[path = "interrupted.rs"]
+mod interrupted;
 #[path = "project_backup.rs"]
 mod project;
 
@@ -226,6 +228,18 @@ fn export_run(
     let src = root.join(run);
     let dest = output.join("runs").join(run);
     let job = book.jobs.get(&f.job).context("未登记任务")?;
+    if result["status"] == "error"
+        && (result.get("component").is_some() || available(&src.join("vault/permit.json"))?)
+    {
+        ensure!(
+            book.frozen
+                && job.state.frozen
+                && !job.state.success
+                && job.receipt.is_none()
+                && job.proofs.iter().all(|p| p.run != *run)
+        );
+        return interrupted::export(root, &dest, offline, f, result, job, index);
+    }
     if let Some(alias) = job.order.text.strip_prefix("project/")
         && job.order.name == format!("project_{alias}")
     {
@@ -362,6 +376,7 @@ fn build(
     window: &str,
     output: &Path,
     trusted: Option<&Value>,
+    fault: bool,
 ) -> Result<Value> {
     ensure!(
         identifier(window)
@@ -391,6 +406,7 @@ fn build(
     index["requests"] = json!(requests);
     let mut attempts = db.prepare("SELECT spec,result FROM attempts ORDER BY started")?;
     let mut rows = attempts.query([])?;
+    let mut failed = false;
     while let Some(row) = rows.next()? {
         let f: Flight = serde_json::from_str(&row.get::<_, String>(0)?)?;
         let result: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
@@ -403,6 +419,20 @@ fn build(
             &book,
             &mut index,
         )?;
+        if fault {
+            ensure!(!failed, "隔离后又有派发");
+            match result["status"].as_str() {
+                Some("error") => {
+                    ensure!(index["interrupted"][&f.run].is_object(), "缺少作者退出证据");
+                    failed = true;
+                }
+                Some("pass" | "retry" | "cancelled") => {}
+                _ => anyhow::bail!("尝试结果不明"),
+            }
+        }
+    }
+    if fault {
+        ensure!(book.frozen == failed, "隔离与尝试记录不符");
     }
     for (id, job) in &book.jobs {
         for (step, p) in job.proofs.iter().enumerate() {
@@ -421,6 +451,9 @@ fn build(
         index["reservations"][id] =
             json!({"held":job.state.held,"reservations":job.state.reservations});
     }
+    if fault {
+        archive_fault_requests(&db, dir, output, &status, &mut index, trusted.is_none())?;
+    }
     let bytes = serde_json::to_vec_pretty(&index)?;
     if let Some(expected) = trusted {
         ensure!(*expected == index, "备份索引不一致");
@@ -433,9 +466,17 @@ fn build(
 }
 
 pub(super) fn create(dir: &Path, window: &str, output: &Path) -> Result<Value> {
+    snapshot(dir, window, output, false)
+}
+
+pub(super) fn create_fault(dir: &Path, window: &str, output: &Path) -> Result<Value> {
+    snapshot(dir, window, output, true)
+}
+
+fn snapshot(dir: &Path, window: &str, output: &Path, fault: bool) -> Result<Value> {
     let runs = std::env::current_dir()?.join("var/phase3-24c");
     let _db = stopped_db(&dir.join("queue.sqlite3"))?;
-    let reply = build(dir, &runs, window, output, None)?;
+    let reply = build(dir, &runs, window, output, None, fault)?;
     for file in ["queue.sqlite3", "status.json"] {
         ensure!(
             read(&dir.join(file))? == read(&output.join(file))?,
@@ -443,6 +484,64 @@ pub(super) fn create(dir: &Path, window: &str, output: &Path) -> Result<Value> {
         );
     }
     Ok(reply)
+}
+
+fn archive_fault_requests(
+    db: &Connection,
+    dir: &Path,
+    output: &Path,
+    status: &Value,
+    index: &mut Value,
+    live: bool,
+) -> Result<()> {
+    index["quarantined"] = json!(true);
+    if live {
+        let stamp: String = db.query_row(
+            "SELECT detail FROM events WHERE seq=1 AND kind='open'",
+            [],
+            |r| r.get(0),
+        )?;
+        let info = dir.join("queue.sqlite3").symlink_metadata()?;
+        ensure!(
+            serde_json::from_str::<Value>(&stamp)? == json!({"dev":info.dev(),"ino":info.ino()}),
+            "隔离队列身份已变化"
+        );
+    }
+    let mut requests = db.prepare("SELECT detail FROM events WHERE kind='request' ORDER BY seq")?;
+    let mut count = 0;
+    for row in requests.query_map([], |r| r.get::<_, String>(0))? {
+        let event: Value = serde_json::from_str(&row?)?;
+        let file = event["file"].as_str().context("缺少请求文件名")?;
+        ensure!(file.strip_suffix(".txt").is_some_and(identifier));
+        let path = format!("requests/{file}");
+        let bytes = read(&dir.join(&path))?;
+        let original: super::Request = serde_json::from_slice(&bytes)?;
+        ensure!(
+            json!(original)
+                == json!({"protocol_version":1,"window":status["window"],
+            "request_id":event["id"],"session":event["session"],"op":event["op"]}),
+            "隔离请求与原始事件不符"
+        );
+        index["files"][&path] = json!(hash(&bytes));
+        write(&output.join(&path), &bytes)?;
+        count += 1;
+    }
+    if live {
+        ensure!(
+            fs::read_dir(dir.join("requests"))?.count() == count,
+            "存在未登记的请求"
+        );
+    }
+    let detail: String = db.query_row(
+        "SELECT detail FROM events WHERE kind='close' ORDER BY seq DESC LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure!(
+        serde_json::from_str::<Value>(&detail)?["clean"] == false,
+        "缺少异常关闭事件"
+    );
+    Ok(())
 }
 
 fn compare_tree(source: &Path, staged: &Path) -> Result<()> {
@@ -474,6 +573,7 @@ pub(super) fn restore(backup: &Path, window: &str, digest: &str, output: &Path) 
         window,
         output,
         Some(&expected),
+        expected["quarantined"] == true,
     )?;
     compare_tree(backup, output)?;
     ensure!(reply["sha256"] == digest);
@@ -511,6 +611,67 @@ mod tests {
         let (dir, store) = queue()?;
         close(&dir, store)?;
         Ok(dir)
+    }
+
+    #[test]
+    fn isolated_queue_requires_original_database_and_exact_request_archive() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let dir = tmp.path().canonicalize()?;
+        let path = dir.join("queue.sqlite3");
+        let mut store = Store::open(&path, "pilot".into())?;
+        let info = path.metadata()?;
+        store.commit(
+            "open",
+            json!({"dev":info.dev(),"ino":info.ino()}),
+            Book::default(),
+        )?;
+        let request = json!({"protocol_version":1,"window":"pilot","session":"pilot","request_id":"one",
+            "op":{"type":"submit","order":{"name":"甲","text":"逐项限幅","mode":"A","steps":[{"limit":13}]}}});
+        store.accept(
+            "one.txt",
+            serde_json::from_value(request.clone())?,
+            &Ready::default(),
+        )?;
+        store.commit(
+            "close",
+            json!({"clean":false,"held":store.book.ready}),
+            store.book.clone(),
+        )?;
+        let status = json!({"book":store.book,"window":"pilot","open":false,"pid":std::process::id(),
+            "card":crate::desk::pilot_card(&store,false)?});
+        drop(store);
+        fs::write(dir.join("status.json"), status.to_string())?;
+        let file = dir.join("requests/one.txt");
+        let capture = || -> Result<Value> {
+            let temp = TempDir::new()?;
+            create_fault(&dir, "pilot", &temp.path().canonicalize()?)
+        };
+        assert!(capture().is_err());
+        let mut changed = request.clone();
+        changed["request_id"] = json!("two");
+        write(&file, &serde_json::to_vec(&changed)?)?;
+        assert!(capture().is_err());
+        fs::write(&file, request.to_string())?;
+        let archive = TempDir::new()?;
+        let source = archive.path().canonicalize()?;
+        let pin = create_fault(&dir, "pilot", &source)?;
+        assert_eq!(pin["receipts"], 0);
+        fs::rename(&path, dir.join("original"))?;
+        fs::copy(dir.join("original"), &path)?;
+        assert!(capture().is_err());
+        tmp.close()?;
+        let copy = TempDir::new()?;
+        let out = copy.path().canonicalize()?;
+        assert_eq!(
+            restore(&source, "pilot", pin["sha256"].as_str().unwrap(), &out)?,
+            pin
+        );
+        assert_eq!(super::super::read(&out.join("requests/one.txt"))?, request);
+        assert_eq!(
+            super::super::read(&out.join("status.json"))?["book"]["ready"],
+            json!(["J001"])
+        );
+        Ok(())
     }
 
     fn claimed() -> Result<(TempDir, Store, Flight)> {
@@ -579,7 +740,14 @@ mod tests {
         close(&dir, store)?;
         let backup = TempDir::new()?;
         let path = backup.path().canonicalize()?;
-        let info = build(&dir.path().canonicalize()?, &runs, "pilot", &path, None)?;
+        let info = build(
+            &dir.path().canonicalize()?,
+            &runs,
+            "pilot",
+            &path,
+            None,
+            false,
+        )?;
         dir.close()?;
         let out = TempDir::new()?;
         let digest = info["sha256"].as_str().unwrap();
@@ -622,7 +790,14 @@ mod tests {
         )?;
         let backup = TempDir::new()?;
         let path = backup.path().canonicalize()?;
-        let info = build(&dir.path().canonicalize()?, &runs, "pilot", &path, None)?;
+        let info = build(
+            &dir.path().canonicalize()?,
+            &runs,
+            "pilot",
+            &path,
+            None,
+            false,
+        )?;
         dir.close()?;
         let dst = TempDir::new()?;
         let restored = restore(

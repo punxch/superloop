@@ -20,6 +20,7 @@ use superloop_core::{Command, Effect, Fact, Input, Kind, Mode, Phase, State, dec
 pub(crate) use host::reconcile::reconcile;
 pub(crate) const B_EDITOR: &str = "extensions/pilot/editor.py";
 pub(crate) const B_SCOPE: &str = "extensions/pilot/scope_actor.py";
+const A_DIRECT: &str = "extensions/pilot/direct.py";
 
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -234,6 +235,8 @@ impl Lab {
             for tool in ["variant", "codex_actor", "verifier"] {
                 self.register(&format!("extensions/phase3-24d/{tool}.py"))?;
             }
+            self.register(A_DIRECT)?;
+            self.register("extensions/pilot/direct_writer.py")?;
         }
         Ok(())
     }

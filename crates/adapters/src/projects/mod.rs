@@ -55,22 +55,59 @@ fn author(
             return Ok(json!({"run":q.run,"status":"cancelled","tokens":0}));
         }
     }
-    let dir = tempfile::Builder::new()
-        .prefix("C")
-        .rand_bytes(10)
-        .tempdir_in(RUNS)?
-        .keep();
+    let mut results = BTreeMap::new();
+    let new_batch = || {
+        tempfile::Builder::new()
+            .prefix("C")
+            .rand_bytes(10)
+            .tempdir_in(RUNS)
+            .map(tempfile::TempDir::keep)
+    };
+    #[cfg(not(test))]
+    let dir = new_batch()?;
+    #[cfg(test)]
+    let dir = if queue.is_some() && Path::new("offline-first.json").try_exists()? {
+        // Only the test driver can start with a previously sealed first component.
+        let seed: Value = serde_json::from_slice(&fs::read("offline-first.json")?)?;
+        let batch = seed["batch"].as_str().context("缺少回放批号")?;
+        let first = p.limits.keys().next().context("缺少首组件")?;
+        let run = format!("{batch}-multi-S1-T1");
+        ensure!(
+            Path::new("offline-only").is_file()
+                && name == "multi"
+                && first == "returns.py"
+                && seed["mode"] == json!(mode)
+                && seed["first"]["status"] == "pass"
+                && seed["first"]["run"] == run
+                && batch.len() == 11
+                && batch.starts_with('C')
+                && batch.bytes().all(|c| c.is_ascii_alphanumeric())
+        );
+        let dir = Path::new(RUNS).join(batch);
+        fs::create_dir(&dir)?;
+        results.insert(first, seed["first"].clone());
+        dir
+    } else {
+        new_batch()?
+    };
     let job = dir.file_name().unwrap().to_str().unwrap();
     eprintln!("component batch {job} {name} {mode:?}");
-    let mut results = BTreeMap::new();
     let mut cancelled = None;
     for (ix, (file, limit)) in p.limits.iter().enumerate() {
+        #[cfg(test)]
+        if results.contains_key(file) {
+            continue;
+        }
         let step = ix + 1;
         let run = format!("{job}-{name}-S{step}-T1");
         let (tx, _rx) = mpsc::channel();
         let request = json!({"job":name,"mode":mode,"step":step,"attempt":1,"run":run,
     "limit":limit,"challenge":false,"delay":0,"text":format!("{name}/{file}")});
-        let row = crate::trial::run_step(request, tx)?;
+        let row = crate::trial::run_step(request, tx).with_context(|| pilot::FailedComponent {
+            batch: job.into(),
+            step,
+            completed: json!(results),
+        })?;
         ensure!(row["status"] == "pass" && row["run"] == run);
         results.insert(file, row);
         if let Some(q) = queue

@@ -45,6 +45,21 @@ pub(super) struct Queue<'a> {
     send: mpsc::Sender<Value>,
 }
 
+// A failed step never reaches Queue::archive. Keep its identity in the
+// queue's original finish event, without treating it as a delivery.
+#[derive(Debug)]
+pub(crate) struct FailedComponent {
+    pub batch: String,
+    pub step: usize,
+    pub completed: Value,
+}
+
+impl std::fmt::Display for FailedComponent {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "工程组件 {} 第 {} 步中断", self.batch, self.step)
+    }
+}
+
 impl Queue<'_> {
     pub(super) fn notify(&self, phase: Phase, refs: &Value) -> Result<()> {
         self.send.send(json!({

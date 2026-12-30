@@ -9,6 +9,8 @@ extensions/phase3-24d/delegate.py
 extensions/pilot/delegate.py
 extensions/pilot/author.py
 extensions/pilot/editor.py
+extensions/pilot/direct.py
+extensions/pilot/direct_writer.py
 extensions/pilot/scope_actor.py
 extensions/pilot/bridge.mjs
 extensions/pilot/project_git.py

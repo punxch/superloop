@@ -95,6 +95,12 @@ fn snapshot_owner(dir: &Path, attempt: u64) -> Result<()> {
 }
 pub(super) fn closed(dir: &Path, w: &str) -> Result<Value> {
     verify_paths(dir, w)?;
+    ensure!(
+        dir.join("quarantine.json")
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+        "隔离记录与正常关闭冲突"
+    );
     let seal = read(&dir.join("closed.json"))?;
     ensure!(
         seal["window"] == w
@@ -104,6 +110,48 @@ pub(super) fn closed(dir: &Path, w: &str) -> Result<Value> {
     );
     Ok(seal)
 }
+
+// Only the waiting parent can record this at the point of abnormal exit.
+// Never backfill a missing seal from an old installation during recovery.
+fn fault_record(dir: &Path, w: &str, attempt: u64, pid: u32, pin: &Value) -> Result<Value> {
+    ensure!(attempt <= 2 && pid > 1);
+    let status = card(dir, w)?;
+    let exit = read(&dir.join(format!("exit-{attempt}.json")))?;
+    let supervisor = dir.join("supervisor.lock");
+    ensure!(
+        dir.join("closed.json")
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            && status["pid"] == pid
+            && status["open"] == false
+            && status["book"]["active"].is_null()
+            && status["book"]["seq"] == pin["seq"]
+            && pin["window"] == w
+            && exit == json!({"pid":pid,"attempt":attempt,"exit":1,"signal":null})
+            && read(&dir.join(format!("owner-{attempt}")))? == pid
+            && read(&supervisor)? == pid,
+        "未确认异常关闭或监督器退出"
+    );
+    let idle = File::open(supervisor)?;
+    idle.try_lock().context("监督器仍在运行")?;
+    Ok(json!({"window":w,"seq":pin["seq"],"pin":pin,"exit":exit,
+        "binding":sha(&raw(&dir.join("binding.json"))?),
+        "queue":sha(&raw(&dir.join("queue.sqlite3"))?),
+        "status":sha(&raw(&dir.join("status.json"))?)}))
+}
+
+pub(super) fn fault(dir: &Path, w: &str, pin: &Value) -> Result<Value> {
+    verify_paths(dir, w)?;
+    let record = read(&dir.join("quarantine.json")).context("缺少隔离时的关闭证据")?;
+    let attempt = serde_json::from_value(record["exit"]["attempt"].clone())?;
+    let pid = serde_json::from_value(record["exit"]["pid"].clone())?;
+    ensure!(
+        record == fault_record(dir, w, attempt, pid, pin)?,
+        "隔离现场或备份已变化"
+    );
+    Ok(record)
+}
+
 fn supervise(dir: &Path, w: &str) -> Result<()> {
     for n in 0..=2 {
         if n > 0 {
@@ -129,6 +177,15 @@ fn supervise(dir: &Path, w: &str) -> Result<()> {
         sent?;
         if exit.success() && dir.join("closed.json").is_file() {
             return Ok(());
+        }
+        if exit.code() == Some(1) {
+            let backups = home()?.join("backups");
+            identity(&backups)?;
+            let stage = tempfile::tempdir_in(backups)?;
+            let pin =
+                backup::create_fault(dir, w, stage.path()).context("无法确认隔离现场，保持停派")?;
+            let record = fault_record(dir, w, n, child.id(), &pin)?;
+            save(&dir.join("quarantine.json"), &record)?;
         }
         ensure!(
             exit.signal().is_some() && !dir.join("STOP").try_exists()?,
@@ -184,4 +241,51 @@ pub(super) fn start() -> Result<()> {
     state.owner = 0;
     save(&base.join("control.json"), &state)?;
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isolation_needs_matching_owner_exit_and_idle_lock() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().canonicalize()?;
+        let pid = std::process::id();
+        let w = "P0123456789";
+        let pin = json!({"seq":2,"window":w});
+        let record = || fault_record(&dir, w, 0, pid, &pin);
+        save(
+            &dir.join("status.json"),
+            &json!({"window":w,"open":false,"pid":pid,
+            "book":{"seq":2,"active":null}}),
+        )?;
+        fs::write(dir.join("queue.sqlite3"), "queue")?;
+        fs::write(dir.join("binding.json"), "binding")?;
+        snapshot_owner(&dir, 0)?;
+        let lock = dir.join("supervisor.lock");
+        save(&lock, &pid)?;
+        let exit = dir.join("exit-0.json");
+        assert!(record().is_err());
+        save(
+            &exit,
+            &json!({"pid":pid,"attempt":0,"exit":null,"signal":9}),
+        )?;
+        assert!(record().is_err());
+        save(
+            &exit,
+            &json!({"pid":pid,"attempt":0,"exit":1,"signal":null}),
+        )?;
+        let busy = File::open(&lock)?;
+        busy.try_lock()?;
+        assert!(record().is_err());
+        drop(busy);
+        assert_eq!(record()?["pin"], pin);
+        save(&lock, &json!(pid + 1))?;
+        assert!(record().is_err());
+        save(&lock, &pid)?;
+        save(&dir.join("closed.json"), &json!({}))?;
+        assert!(record().is_err());
+        Ok(())
+    }
 }

@@ -388,7 +388,16 @@ fn drive(store: &mut Store, dir: &Path, mut inbox: Inbox) -> Result<()> {
                 Err(error) => {
                     next = store.book.clone();
                     next.isolate("执行异常，隔离待复核");
-                    json!({"status":"error","reason":error.to_string()})
+                    let mut detail = json!({"status":"error","reason":error.to_string()});
+                    if let Some(c) = error.downcast_ref::<crate::projects::pilot::FailedComponent>()
+                    {
+                        detail["reason"] = json!(format!("{error:#}"));
+                        detail["component"] = json!({"batch":c.batch,"step":c.step});
+                        if c.step > 1 {
+                            detail["component"]["completed"] = c.completed.clone();
+                        }
+                    }
+                    detail
                 }
             };
             next.parents(&inbox.ready(&next));

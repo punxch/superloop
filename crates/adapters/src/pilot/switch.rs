@@ -36,7 +36,7 @@ fn previous_build(version: &str, expected: &str) -> Result<()> {
     Ok(())
 }
 
-fn reconcile(base: &Path, new_sha: &str) -> Result<Value> {
+fn reconcile(base: &Path, new_sha: &str, isolated: Option<&str>) -> Result<Value> {
     let mut windows = json!({});
     let mut calls = BTreeSet::new();
     let root = base.join("windows");
@@ -45,7 +45,7 @@ fn reconcile(base: &Path, new_sha: &str) -> Result<Value> {
         let name = item?.file_name();
         let w = name.to_str().context("窗口名异常")?;
         let dir = window(base, w)?;
-        let seal = guard::closed(&dir, w)?;
+        let fault = isolated == Some(w);
         let build = read(&dir.join("binding.json"))?["manifest"].clone();
         ensure!(
             build == OLD_SHA
@@ -58,12 +58,13 @@ fn reconcile(base: &Path, new_sha: &str) -> Result<Value> {
         ensure!(
             status["open"] == false
                 && book.active.is_none()
-                && !book.frozen
-                && book.ready.is_empty()
-                && book.jobs.values().all(|j| !j.state.frozen
-                    && (j.state.success || j.state.cancelled)
-                    && j.state.held == 0
-                    && j.state.reservations.is_empty()),
+                && (fault
+                    || (!book.frozen
+                        && book.ready.is_empty()
+                        && book.jobs.values().all(|j| !j.state.frozen
+                            && (j.state.success || j.state.cancelled)
+                            && j.state.held == 0
+                            && j.state.reservations.is_empty()))),
             "窗口有未完成任务或预留 {w}"
         );
         for item in fs::read_dir(dir.join("inbox"))? {
@@ -79,10 +80,18 @@ fn reconcile(base: &Path, new_sha: &str) -> Result<Value> {
         }
         let pin =
             read(&base.join("pins").join(format!("{w}.json"))).context("先备份并恢复所有窗口")?;
+        let verified_seal = || {
+            if fault {
+                guard::fault(&dir, w, &pin)
+            } else {
+                guard::closed(&dir, w)
+            }
+        };
+        let seal = verified_seal()?;
         ensure!(
-            pin == archived(base, w, "backup")?
-                && pin == archived(base, w, "restore")?
-                && pin["unsettled"] == json!({}),
+            pin == archived(base, w, "backup", fault)?
+                && pin == archived(base, w, "restore", fault)?
+                && (fault || pin["unsettled"] == json!({})),
             "窗口备份或结算不符"
         );
         let manifest = read(&base.join("backups").join(w).join("manifest.json"))?;
@@ -90,7 +99,7 @@ fn reconcile(base: &Path, new_sha: &str) -> Result<Value> {
             seal["seq"] == pin["seq"]
                 && seal["queue"] == manifest["files"]["queue.sqlite3"]
                 && seal["status"] == manifest["files"]["status.json"]
-                && seal == guard::closed(&dir, w)?,
+                && seal == verified_seal()?,
             "原窗口与备份不同"
         );
         for ids in manifest["operations"]
@@ -109,6 +118,46 @@ fn reconcile(base: &Path, new_sha: &str) -> Result<Value> {
             "operations":manifest["operations"],"receipts":manifest["receipts"]});
     }
     Ok(windows)
+}
+
+// The rollback request records the original control and all reconciled
+// windows. It is not a release of the slot or a normal handover.
+fn fault_handover(
+    base: &Path,
+    ctl: &Control,
+    digest: &str,
+    windows: &Value,
+) -> Result<(PathBuf, Value)> {
+    let w = ctl.window.as_deref().context("缺少故障窗口")?;
+    ensure!(
+        ctl.root == identity(base)?
+            && ctl.version == VERSION
+            && ctl.manifest == digest
+            && ctl.phase == Phase::Quarantined
+            && ctl.owner == 0
+            && windows[w]["manifest"] == digest,
+        "隔离窗口与当前版本不符"
+    );
+    let seal = guard::fault(&window(base, w)?, w, &windows[w]["pin"])?;
+    Ok((
+        base.join("pins").join(format!("{w}.rollback")),
+        json!({"control":ctl,"windows":windows,"seal":seal,"target":OLD}),
+    ))
+}
+
+pub(super) fn prepare_fault(base: &Path, ctl: &Control, w: &str) -> Result<Value> {
+    let digest = package::check(true)?;
+    let windows = reconcile(base, &digest, Some(w))?;
+    let (path, entry) = fault_handover(base, ctl, &digest, &windows)?;
+    if path.try_exists()? {
+        ensure!(read(&path)? == entry, "隔离回退记录不符");
+    } else {
+        save(&path, &entry)?;
+    }
+    Ok(
+        json!({"window":w,"phase":ctl.phase,"open":false,"fallback":"仅查询",
+        "target":OLD,"pin":windows[w]["pin"]}),
+    )
 }
 
 fn check(ctl: &Control, base: &Path, new_sha: &str, windows: &Value) -> Result<()> {
@@ -172,11 +221,28 @@ pub(super) fn select(target: &str) -> Result<Value> {
     let path = base.join("control.json");
     let current: Control = serde_json::from_slice(&raw(&path)?)?;
     ensure!(
-        current.owner == 0 && !matches!(current.phase, Phase::Running | Phase::Quarantined),
-        "执行位尚未正常释放"
+        current.owner == 0 && current.phase != Phase::Running,
+        "执行位尚未释放"
     );
-    let windows = reconcile(&base, &new_sha)?;
-    check(&current, &base, &new_sha, &windows)?;
+    let isolated = if current.phase == Phase::Quarantined {
+        ensure!(
+            target == OLD && current.version == VERSION,
+            "隔离后只能回退至首版查询"
+        );
+        Some(current.window.as_deref().context("缺少隔离窗口")?)
+    } else {
+        None
+    };
+    let windows = reconcile(&base, &new_sha, isolated)?;
+    if isolated.is_some() {
+        let (path, entry) = fault_handover(&base, &current, &new_sha, &windows)?;
+        ensure!(
+            read(&path).context("先核对故障窗口并执行 rollback")? == entry,
+            "故障窗口与回退记录不符"
+        );
+    } else {
+        check(&current, &base, &new_sha, &windows)?;
+    }
     let parked = base.join("versions");
     make(&parked)?;
     let record = |v: &str| parked.join(format!("{v}.json"));
@@ -245,10 +311,15 @@ pub(super) fn select(target: &str) -> Result<Value> {
     if current.version == target {
         return Ok(json!({"selected":current,"windows":windows,"changed":false}));
     }
-    save(
-        &record(&current.version),
-        &json!({"control":current,"windows":windows}),
-    )?;
+    if let Some(w) = isolated {
+        next.phase = Phase::Quarantined;
+        next.window = Some(w.to_owned());
+    } else {
+        save(
+            &record(&current.version),
+            &json!({"control":current,"windows":windows}),
+        )?;
+    }
     save(&path, &next)?;
     Ok(json!({"selected":next,"windows":windows,"changed":true}))
 }
