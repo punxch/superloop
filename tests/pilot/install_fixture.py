@@ -107,6 +107,37 @@ def access(path, flags):
     os.close(os.open(path, flags | os.O_NOFOLLOW))
 
 
+def management_paths(root):
+    from authority_preflight import MANAGEMENT
+    directories = {slot: root / path.relative_to("/") for slot, path in MANAGEMENT.items()}
+    files = {slot + "_" + name: directories[slot] / name
+             for slot in ("manager", "launcher") for name in ("program", "dependency")}
+    files.update({name: directories["vault"] / name for name in ("order", "pin")})
+    return directories, files
+
+
+def probe_management(role):
+    directories, files = management_paths(Path.cwd())
+    assert Path("card").read_bytes() == b"offline\n"
+    if role == "control":
+        for path in files.values():
+            assert path.read_bytes() == b"offline only\n"
+        return 0
+    count = 0
+    for slot, path in directories.items():
+        if role != "service" or slot != "launcher":
+            count += denied(os.listdir, path)
+        count += denied(os.rename, path, path.with_name("moved"))
+        count += denied(access, path / "injected", os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    for path in files.values():
+        count += denied(access, path, os.O_WRONLY)
+        if role == "service" and path.parent == directories["launcher"]:
+            assert path.read_bytes() == b"offline only\n"
+        else:
+            count += denied(access, path, os.O_RDONLY)
+    return count
+
+
 def probe_files(role):
     program = Path.cwd() / PROGRAM_DIR
     state = Path.cwd() / STATE_DIR
@@ -136,11 +167,16 @@ def probe_files(role):
             count += denied(access, path, os.O_RDONLY)
             count += denied(access, path, os.O_WRONLY)
             count += denied(os.listdir, path.parent)
+    return count
+
+
+def probe_tree(role, options):
+    count = probe_management(role) if options == ["authority"] else probe_files(role)
     rows = [dict(role=role, denied=count, parent=os.getppid(), pid=os.getpid(), group=os.getpgrp())]
     if role in ("main", "helper"):
         child = "helper" if role == "main" else "child"
         rows.extend(json.loads(subprocess.check_output(
-            [sys.executable, "-IBS", __file__, child], timeout=6)))
+            [sys.executable, "-IBS", __file__, child, *options], timeout=6)))
     return rows
 
 
@@ -151,4 +187,4 @@ if __name__ == "__main__":
         sys.exit("invalid test fixture")
     if sys.argv[1] == "launch":
         sys.exit(probe_launch())
-    print(json.dumps(probe_files(sys.argv[1])))
+    print(json.dumps(probe_tree(sys.argv[1], sys.argv[2:])))

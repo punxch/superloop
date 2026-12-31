@@ -132,10 +132,16 @@ class Observation:
     def read(cls):
         return cls(target_snapshot(), local_names())
 
-    def check(self, after):
-        require(self == after, "deployment inputs changed")
+    def require_parents(self):
         require(self.targets[1].keys() == TARGETS.keys() and all(self.targets[1].values()),
                 "missing parent chain")
+
+    def require_fresh(self):
+        self.require_parents()
         require(set(self.names) == {"user", "group", "system_job"}
                 and all(status == "absent" for status in self.names.values()),
                 "candidate identity or label occupied or unknown")
+
+    def check(self, after):
+        require(self == after, "deployment inputs changed")
+        self.require_fresh()

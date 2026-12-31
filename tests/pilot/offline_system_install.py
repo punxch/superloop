@@ -19,7 +19,8 @@ from offline_baseline import CURRENT
 from offline_recovery import ROOT, check_release, selected
 from protected_runtime import source_binding
 from internal_install import PROGRAM_DIR, STATE_DIR, STATE_NAMES
-from install_fixture import CLIENT, Fixture, IDS, INSTALLER, SERVICE
+from install_fixture import CLIENT, Fixture, IDS, INSTALLER, SERVICE, management_paths
+from authority_preflight import MODES
 from install_target import JOB, Order, RELEASE
 from protected_fs import Refused
 import system_install as tx
@@ -28,7 +29,7 @@ import system_install as tx
 class Trial(ProbeHarness):
     worker_name = "install_fixture.py"
     modules = ProbeHarness.modules + ("deployment_preflight.py", "install_target.py",
-                                      "system_install.py", "trusted_launcher.py")
+                                      "system_install.py", "trusted_launcher.py", "authority_preflight.py")
 
     def plan(self, label):
         machine = Fixture.fresh(self.fresh(label))
@@ -74,6 +75,45 @@ class Trial(ProbeHarness):
         self.launch(other, foreign_order, foreign_pin)
         print("Cold launch, release binding and identity checks passed.", flush=True)
 
+    def check_tree(self, root, policy, role, denials, *options):
+        self.probes += 1
+        command = [sys.executable, "-IBS", self.worker, role, *options]
+        code, output = self.run(root, command, policy=policy)
+        assert code == 0, (role, code, output)
+        rows = json.loads(output)
+        expected = ["main", "helper", "child"] if role == "main" else [role]
+        assert [r["role"] for r in rows] == expected
+        for index, row in enumerate(rows):
+            assert row["group"] == rows[0]["pid"]
+            assert row["parent"] == (rows[index - 1]["pid"] if index else os.getpid())
+            assert row["denied"] == denials
+
+    def management(self):
+        root = Fixture.fresh(self.fresh("authority")).root
+        directories, files = management_paths(root)
+        for path in directories.values():
+            path.mkdir()
+        for kind, path in files.items():
+            with path.open("xb") as stream:
+                stream.write(b"offline only\n")
+            path.chmod(MODES[kind][1])
+        for slot, path in directories.items():
+            path.chmod(MODES[slot + "_directory"][1])
+
+        def snapshot():
+            return [(p.stat().st_ino, p.stat().st_mode, sorted(os.listdir(p)) if p.is_dir()
+                     else p.read_bytes()) for p in (*directories.values(), *files.values())]
+
+        before = snapshot()
+        self.check_tree(root, POLICY, "control", 0, "authority")
+        for role, denials in (("service", 18), ("main", 21)):
+            hidden = [p for key, p in directories.items() if role == "main" or key != "launcher"]
+            rules = " ".join(f"(subpath {json.dumps(str(path))})" for path in hidden)
+            policy = POLICY + "\n(deny file-read* " + rules + ")"
+            self.check_tree(root, policy, role, denials, "authority")
+        assert before == snapshot()
+        print("Authority samples unchanged. Service 18 denials, desktop 3 x 21.", flush=True)
+
     def permissions(self):
         machine, order, pin = self.ready("permissions")
         root = machine.root
@@ -82,19 +122,8 @@ class Trial(ProbeHarness):
             f"(subpath {json.dumps(str(state / name))})" for name in STATE_NAMES) + ")"
         desktop = POLICY + "\n(deny file-read* " + " ".join(
             f"(subpath {json.dumps(str(root / name))})" for name in ("Library", "private")) + ")"
-        for policy, role in ((service, "service"), (desktop, "main")):
-            self.probes += 1
-            code, output = self.run(root, [sys.executable, "-IBS", self.worker, role], policy=policy)
-            assert code == 0, (role, code, output)
-            rows = json.loads(output)
-            assert [r["role"] for r in rows] == (["service"] if role == "service"
-                                                 else ["main", "helper", "child"])
-            assert rows[0]["parent"] == os.getpid()
-            for index, row in enumerate(rows):
-                assert row["group"] == rows[0]["pid"]
-                if index:
-                    assert row["parent"] == rows[index - 1]["pid"]
-                assert row["denied"] == (10 if role == "service" else 25)
+        self.check_tree(root, service, "service", 10)
+        self.check_tree(root, desktop, "main", 25)
         self.launch(machine, order, pin, "private state in use")
         for name in STATE_NAMES:
             assert (state / name / "probe").read_bytes() == b"offline"
@@ -374,8 +403,10 @@ class Trial(ProbeHarness):
             assert before == [path.stat() for path in (program, state, sample)]
             print("Preserved both sides:", case, flush=True)
 
-    def run_all(self):
+    def run_all(self, *, authority=False):
         assert PINS == RELEASE
+        if authority:
+            self.management()
         self.normal()
         self.permissions()
         self.drift()
@@ -392,7 +423,10 @@ class Trial(ProbeHarness):
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--deadline", required=True, type=int)
-    remaining = parser.parse_args().deadline - time.time()
+    parser.add_argument("--authority", action="store_true",
+                        help="Include synthetic management and credential access probes")
+    args = parser.parse_args()
+    remaining = args.deadline - time.time()
     if (not __debug__ or not 360 < remaining <= 1800 or selected != CURRENT or ROOT != Path.cwd()
             or sys.version_info[:2] != (3, 14) or sys.platform != "darwin"
             or os.getuid() != os.geteuid() or not os.getuid()):
@@ -403,7 +437,7 @@ def main():
     work = Path(tempfile.mkdtemp(prefix="system-install-evidence-", dir=ROOT / "var"))
     print("Local evidence:", work.name, flush=True)
     try:
-        Trial(work, end, source).run_all()
+        Trial(work, end, source).run_all(authority=args.authority)
     finally:
         assert source_binding(ROOT) == source and check_release() == original
 
