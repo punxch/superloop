@@ -52,6 +52,22 @@ impl Step {
         self.spec.settings.delay
     }
 
+    pub(super) fn check_binding(&self, path: &Path, db: &Connection) -> Result<()> {
+        let s = &self.spec;
+        let stored: String = db.query_row(
+            "SELECT json_extract(data,'$.step') FROM observations WHERE json_type(data,'$.step')='object' LIMIT 1",
+            [], |row| row.get(0))?;
+        ensure!(
+            path.file_name().and_then(|v| v.to_str()) == Some(s.run.as_str())
+                && serde_json::from_str::<Value>(&stored)?
+                    == json!({"run":s.run,"job":s.job,"step":s.step,
+                "mode":s.mode,"attempt":s.settings.attempt})
+                && json_file(&path.join("vault/step.json"))? == serde_json::to_value(&s.settings)?,
+            "恢复步骤与原请求不符"
+        );
+        Ok(())
+    }
+
     pub(super) fn project_run(&self) -> Option<&str> {
         self.spec.project_run.as_deref()
     }

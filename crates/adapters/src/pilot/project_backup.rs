@@ -40,6 +40,7 @@ fn journal(db: &Connection, sql: &str, expected: &Value) -> Result<()> {
 }
 
 pub(super) fn verify_journal(db: &Connection, evidence: &Value) -> Result<()> {
+    deliveries::compare(db, evidence)?;
     let records = observed_calls(evidence)?;
     journal(
         db,
@@ -204,6 +205,7 @@ impl Evidence {
         f: &Flight,
         result: &Value,
         checks: &[String],
+        index: &mut Value,
     ) -> Result<Vec<String>> {
         let alias = &self.project;
         let batch = self.components["batch"].as_str().context("缺少工程批号")?;
@@ -312,6 +314,13 @@ impl Evidence {
                 "组件凭证冲突 {run}"
             );
             let tokens = component_calls(live, &run, &evidence, f.mode, &mut ids)?;
+            deliveries::record(
+                index,
+                &run,
+                Some(&f.run),
+                &evidence,
+                file("vault/permit.json")?,
+            )?;
             ensure!(entry["tokens"] == tokens);
             total = total.checked_add(tokens).context("计量溢出")?;
             after[name] = entry["candidate"].clone();
@@ -369,8 +378,8 @@ pub(super) fn export(
     let evidence: Evidence = serde_json::from_slice(&bytes)?;
     ensure!(evidence.schema == 1 && evidence.job == *run && evidence.project == alias);
     if cancelled {
-        index["operations"][run] =
-            json!(evidence.verify((!offline).then_some(root), f, result, &checks)?);
+        let ids = evidence.verify((!offline).then_some(root), f, result, &checks, index)?;
+        index["operations"][run] = json!(ids);
         return Ok(());
     }
     let passed = checks
@@ -405,7 +414,7 @@ pub(super) fn export(
     } else {
         ensure!(job.state.cancelled, "工程缺少验收凭证");
     }
-    let ids = evidence.verify((!offline).then_some(root), f, result, &checks)?;
+    let ids = evidence.verify((!offline).then_some(root), f, result, &checks, index)?;
     index["operations"][run] = json!(ids);
     Ok(())
 }

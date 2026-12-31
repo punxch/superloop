@@ -41,9 +41,11 @@ try{
      ended=true;
      const done=s.status==='completed'&&s.exitCode===0;
      const ack=String(s.summary||'').includes('SL324_OK');
+     const rejected=input.review_protocol==='host-v1'&&String(s.summary||'').includes('SL324_REJECTED');
+     const terminal=done&&ack!==rejected;
      const failure=/auth_required|authentication|401|登录/i.test(String(s.summary||''))?'AUTH_REQUIRED':'INCOMPLETE';
-     log({stage:'EXIT',status:s.status,exit:s.exitCode,ack,problem:done&&ack?null:failure});
-     process.exitCode=done&&ack?0:24;
+     log({stage:'EXIT',status:s.status,exit:s.exitCode,ack,...(rejected?{rejected}:{}),problem:terminal?null:failure});
+     process.exitCode=terminal?0:24;
      break;
    }
    await sleep(500);

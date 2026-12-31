@@ -194,6 +194,7 @@ impl Inbox {
                 f.file_name(),
             )
         });
+        self.pending.retain(|name, _| path.join(name).is_file());
         for f in files {
             let Some(file) = f.file_name().to_str().map(String::from) else {
                 continue;
@@ -245,7 +246,26 @@ impl Inbox {
                 }
             };
             let id = request.request_id.clone();
-            let reply = store.accept(&file, request, &self.ready(&store.book))?;
+            let tools = self.ready(&store.book);
+            // Same flock as the scoped adapter's final check + spawn. Do not
+            // hold it across the model call or across task-card publication.
+            let gate = if store
+                .book
+                .active
+                .as_ref()
+                .is_some_and(|f| f.mode == superloop_core::Mode::B)
+            {
+                let gate = File::open(RUNS)?;
+                gate.lock()?;
+                Some(gate)
+            } else {
+                None
+            };
+            let reply = store.accept(&file, request, &tools)?;
+            if gate.is_some() {
+                publish_cancel(&store.book, Path::new(RUNS))?;
+            }
+            drop(gate);
             self.seen.insert(file.clone());
             self.pending.remove(&file);
             let archive = dir.join("requests").join(&file);
@@ -260,6 +280,26 @@ impl Inbox {
         Ok(())
     }
 }
+fn publish_cancel(book: &Book, runs: &Path) -> Result<()> {
+    if let Some(f) = &book.active
+        && book.jobs[&f.job].state.cancelled
+    {
+        let vault = runs.join(&f.run).join("vault");
+        let marker = if vault.is_dir() {
+            vault.join("cancel")
+        } else if f.mode == superloop_core::Mode::B {
+            // Cancellation may beat even the creation of the attempt.
+            runs.join(format!(".cancel-{}", f.run))
+        } else {
+            return Ok(());
+        };
+        if !marker.try_exists()? {
+            File::create_new(marker)?.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
 fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str().with_context(|| format!("缺少 {k}"))
 }
@@ -367,6 +407,7 @@ fn drive(store: &mut Store, dir: &Path, mut inbox: Inbox) -> Result<()> {
     let mut pending: Option<Result<Value, mpsc::RecvTimeoutError>> = None;
     let start = Instant::now();
     let parent = rustix::process::getppid();
+    let mut guard_lost = false;
     if pilot.is_some() {
         crate::pilot::check_runtime(dir, &store.window)?;
     }
@@ -388,8 +429,25 @@ fn drive(store: &mut Store, dir: &Path, mut inbox: Inbox) -> Result<()> {
             );
         }
         if pilot.is_some() {
-            if failure.is_none() && parent != rustix::process::getppid() {
-                failure = Some(anyhow::anyhow!("守护进程已退出"));
+            if !guard_lost && parent != rustix::process::getppid() {
+                guard_lost = true;
+                failure.get_or_insert_with(|| anyhow::anyhow!("守护进程已退出"));
+                if let Some(f) = &store.book.active
+                    && f.mode == superloop_core::Mode::B
+                {
+                    let gate = File::open(RUNS)?;
+                    gate.lock()?;
+                    // Revoke the running attempt without fabricating a user
+                    // control request. Drain its channel before isolation.
+                    let mut revoked = store.book.clone();
+                    revoked
+                        .jobs
+                        .get_mut(&f.job)
+                        .context("缺少在途任务")?
+                        .state
+                        .cancelled = true;
+                    publish_cancel(&revoked, Path::new(RUNS))?;
+                }
             }
             if !closing && (failure.is_some() || dir.join("STOP").try_exists()?) {
                 closing = true;
@@ -411,14 +469,7 @@ fn drive(store: &mut Store, dir: &Path, mut inbox: Inbox) -> Result<()> {
             closing = true;
             publish_card(store, false, activity.as_ref())?;
         }
-        if let Some(f) = &store.book.active
-            && store.book.jobs[&f.job].state.cancelled
-        {
-            let vault = Path::new(RUNS).join(&f.run).join("vault");
-            if vault.is_dir() && !vault.join("cancel").exists() {
-                File::create_new(vault.join("cancel"))?.sync_all()?;
-            }
-        }
+        publish_cancel(&store.book, Path::new(RUNS))?;
         // Scan controls first, even when a completion woke the supervisor.
         let event = pending.take();
         let done = matches!(event, Some(Err(mpsc::RecvTimeoutError::Disconnected)));
@@ -454,6 +505,17 @@ fn drive(store: &mut Store, dir: &Path, mut inbox: Inbox) -> Result<()> {
                 .map_err(|_| anyhow::anyhow!("执行线程异常"))
                 .and_then(|r| r)
                 .and_then(|v| {
+                    if pilot.is_some()
+                        && next
+                            .active
+                            .as_ref()
+                            .is_some_and(|f| f.mode == superloop_core::Mode::B)
+                    {
+                        ensure!(
+                            parent == rustix::process::getppid(),
+                            "守护进程已退出，拒收迟到结果"
+                        );
+                    }
                     finish_in(&mut next, &v, Path::new(RUNS))?;
                     Ok(v)
                 });
@@ -486,17 +548,25 @@ fn drive(store: &mut Store, dir: &Path, mut inbox: Inbox) -> Result<()> {
             if closing || store.book.frozen {
                 break;
             }
-            if !store.book.ready.is_empty() {
-                let mut next = store.book.clone();
-                let tools = inbox.ready(&store.book);
+            let resuming = store.book.active.is_some();
+            if (resuming && inbox.pending.is_empty()) || (!resuming && !store.book.ready.is_empty())
+            {
                 if let Some(pilot) = pilot
                     && !pilot.accepting(dir, &store.window)?
                 {
                     break;
                 }
-                let flight = next.claim(&store.window, &tools);
-                next.parents(&tools);
-                store.commit("claim", serde_json::to_value(&flight)?, next)?;
+                let flight = if resuming {
+                    ensure!(pilot.is_some(), "仅受守护窗口可恢复委派");
+                    store.book.active.clone()
+                } else {
+                    let mut next = store.book.clone();
+                    let tools = inbox.ready(&store.book);
+                    let flight = next.claim(&store.window, &tools);
+                    next.parents(&tools);
+                    store.commit("claim", serde_json::to_value(&flight)?, next)?;
+                    flight
+                };
                 activity = flight
                     .as_ref()
                     .filter(|_| pilot.is_some())
@@ -507,6 +577,9 @@ fn drive(store: &mut Store, dir: &Path, mut inbox: Inbox) -> Result<()> {
                     eprintln!("start {}", f.run);
                     let observer = activity.clone();
                     worker = Some(Worker::start(move |tx| {
+                        if resuming {
+                            return crate::trial::restart::resume(spec, tx, observer);
+                        }
                         if pilot.is_some()
                             && let Some(alias) = spec["text"]
                                 .as_str()
@@ -577,5 +650,7 @@ pub fn serve() -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(test, target_os = "macos"))]
+mod scoped_tests;
 #[cfg(test)]
 mod tests;

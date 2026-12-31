@@ -4,12 +4,92 @@ const NO_DIFF: &str = "CVhn7ZV9uai";
 const TIMEOUT: &str = "Cr6vL6CpWdN";
 
 #[test]
+fn project_cancel_reaps_silent_scope_before_returning_the_slot() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let runs = temp.path().canonicalize()?;
+    let job = runs.join("component");
+    fs::create_dir_all(job.join("vault"))?;
+    let script = job.join(B_SCOPE);
+    fs::create_dir_all(script.parent().unwrap())?;
+    fs::write(
+        &script,
+        r#"import os, signal, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+if os.fork():
+    Path("../.cancel-parent").touch()
+time.sleep(2)
+"#,
+    )?;
+    let (pid, code, _, _) = run(
+        &job,
+        &script,
+        "scope",
+        &Value::Null,
+        5,
+        None,
+        Some("parent"),
+        None,
+    )?;
+    assert_ne!(code, 0);
+    assert_eq!(
+        test_kill_process_group(Pid::from_raw(pid as i32).unwrap()),
+        Err(rustix::io::Errno::SRCH)
+    );
+    Ok(())
+}
+
+#[test]
+fn delegation_exit_cannot_release_a_locked_or_unaccounted_writer() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let job = temp.path().canonicalize()?.join("component");
+    let vault = job.join("vault");
+    let target = job.join("repo/units.py");
+    let script = job.join(B_DISPATCH);
+    fs::create_dir_all(&vault)?;
+    fs::create_dir_all(target.parent().unwrap())?;
+    fs::create_dir_all(script.parent().unwrap())?;
+    fs::write(&script, "import sys\nsys.exit(1)")?;
+    fs::write(&target, "source")?;
+    let info = target.metadata()?;
+    let permit = vault.join("permit.json");
+    create(&permit, &json!({"dev":info.dev(),"ino":info.ino()}))?;
+    let invoke = || run(&job, &script, "delegate", &Value::Null, 5, None, None, None);
+    let rereview = || run(&job, &script, "rereview", &Value::Null, 5, None, None, None);
+    for file in [&permit, &target] {
+        let writer = File::open(file)?;
+        writer.lock()?;
+        assert!(invoke().is_err());
+        assert!(rereview().is_err());
+    }
+    assert_eq!(invoke()?.1, 1);
+    let id = digest(&fs::read(&permit)?);
+    create(
+        &vault.join("worker-intent.json"),
+        &json!({"role":"worker","permit_ref":id}),
+    )?;
+    assert!(invoke().is_err());
+    assert!(rereview().is_err());
+    create(
+        &vault.join("worker-closed.json"),
+        &json!({"role":"worker","permit_ref":id,
+        "pgid":rustix::process::getpgrp().as_raw_nonzero()}),
+    )?;
+    assert!(invoke().is_err());
+    Ok(())
+}
+
+#[test]
 fn wake_requires_separate_turns_ordered_after_author_exit_and_balanced_usage() {
     let usage = |n| json!({"input_tokens":n,"output_tokens":1,"cached_input_tokens":0});
     let mut data = json!({"thread":"parent","usage":{"input_tokens":9,"output_tokens":2,"cached_input_tokens":0},
         "dispatch":{"thread":"parent","usage":usage(4)},"review":{"thread":"fresh","usage":usage(5)},
         "started_ns":1,"claimed_ns":2,"writer":{"started_ns":4,"ended_ns":9},
-        "bridge":{"started_ns":3,"ended_ns":10},"wake_ns":11,"evidence":[{"started_ns":12}]});
+        "bridge":{"started_ns":3,"ended_ns":10},"wake_ns":11,"ended_ns":17,
+        "evidence":[{"kind":"diff","command":"git diff -- units.py","started_ns":12,
+                     "ended_ns":13,"exit":0,"output_sha256":digest(b"patch")},
+                    {"kind":"public","command":"/opt/homebrew/bin/python3.14 -IB check.py",
+                     "started_ns":14,"ended_ns":15,"exit":0,"output_sha256":digest(b"SL324_PUBLIC_OK\n")}]});
     assert_eq!(review_thread(&data).unwrap(), "fresh");
     for (path, wrong) in [
         ("/review/thread", json!("parent")),
@@ -21,6 +101,10 @@ fn wake_requires_separate_turns_ordered_after_author_exit_and_balanced_usage() {
         ("/writer/ended_ns", json!(12)),
         ("/review/usage/output_tokens", json!(2)),
         ("/usage/input_tokens", json!(4)),
+        ("/evidence/1/started_ns", json!(12)),
+        ("/evidence/1/output_sha256", json!(digest(b"forged"))),
+        ("/evidence/0/command", json!("read another file")),
+        ("/evidence", json!([{"started_ns":12}])),
     ] {
         let before = data.pointer(path).unwrap().clone();
         *data.pointer_mut(path).unwrap() = wrong;
@@ -213,7 +297,7 @@ fn failed_call(mut lab: Lab, request: Value) -> Result<Value> {
     Ok(call.clone())
 }
 
-fn no_change(fault: Value) -> Result<Value> {
+fn no_change_fixture(fault: &Value) -> Result<(Lab, tempfile::TempDir)> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let step = step::Step::from_value(
@@ -284,9 +368,13 @@ elif fault == "changed":
 elif fault == "public":
     Path("replacement").write_text("public")
     Path("replacement").replace("repo/check.py")
-elif fault == "interrupted":
+elif fault in ("interrupted", "cache_conflict", "duplicate_result"):
     end["error"] = "interrupted"
     meter.update(model=model, terminal_source="interrupted_result")
+    if fault == "cache_conflict":
+        meter["usage"]["cache_read_input_tokens"] = end["usage"]["cache_read_input_tokens"] = 11000
+    if fault == "duplicate_result":
+        meter["counts"]["duplicate"] = 1
 elif fault == "cache":
     messages[1]["usage"]["cache_read_input_tokens"] = 6000
     meter["usage"]["cache_read_input_tokens"] = end["usage"]["cache_read_input_tokens"] = 6000
@@ -308,9 +396,42 @@ sys.exit("rack_exit")
 "#,
     )?;
     lab.register(adapter)?;
+    Ok((lab, dir))
+}
+
+fn no_change(fault: Value) -> Result<Value> {
+    let (lab, _dir) = no_change_fixture(&fault)?;
     let call = failed_call(lab, fault.clone())?;
     assert_eq!(call["stderr_ref"], digest(b"rack_exit\n"), "{fault}");
     Ok(call)
+}
+
+#[test]
+fn stale_evidence_or_an_unverifiable_writer_lock_holds_the_whole_reservation() -> Result<()> {
+    for fault in [
+        json!("stale"),
+        json!("replace"),
+        json!(["file", "permit.json", "{}"]),
+    ] {
+        let (mut lab, dir) = no_change_fixture(&fault)?;
+        assert!(lab.call("delegate", "delegate", fault.clone()).is_err());
+        if fault == "stale" {
+            assert!(!dir.path().join("vault/used").exists());
+        }
+        let held: i64 = lab.db.query_row(
+            "SELECT reserved FROM calls WHERE actual IS NULL AND exit IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(held, 200_000);
+        lab.quarantine()?;
+        lab.archive()?;
+        let saved = json_file(&lab.path.join("evidence.json"))?;
+        assert_eq!(saved["proofs"], json!([]));
+        assert_eq!(saved["trial_receipts"], json!([]));
+        assert_eq!(saved["unsettled"].as_array().unwrap().len(), 1);
+    }
+    Ok(())
 }
 
 #[test]
@@ -332,16 +453,15 @@ fn worker_no_change_bills_both_roles_but_still_fails() -> Result<()> {
 #[test]
 fn worker_no_change_requires_original_target_and_unambiguous_receipts() -> Result<()> {
     let faults = json!([
-        "stale",
-        "replace",
         "changed",
+        "cache_conflict",
+        "duplicate_result",
         "public",
         "cache",
         ["file", "contract.json", "other"],
         ["file", "written.json", "{}"],
         ["file", "cancel", ""],
         ["file", "used", "reused"],
-        ["file", "permit.json", "{}"],
         ["error", "error", "missing_command"],
         ["last", "problem", "AUTH_REQUIRED"],
         ["bridge", "error_code", "TIMEOUT"],

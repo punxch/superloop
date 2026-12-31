@@ -121,7 +121,7 @@ fn reopen(path: &Path, window: &str, pilot: Pilot) -> Result<Store> {
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;")?;
     ensure!(db.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))? == "ok");
     let dir = path.parent().context("缺少窗口目录")?;
-    let book = crate::pilot::backup::audit_live(&db, window, None, dir)?;
+    let book = crate::pilot::backup::audit_restarting(&db, window, dir)?;
     let stamp: String = db.query_row(
         "SELECT detail FROM events WHERE seq=1 AND kind='open'",
         [],
@@ -131,15 +131,35 @@ fn reopen(path: &Path, window: &str, pilot: Pilot) -> Result<Store> {
         serde_json::from_str::<Value>(&stamp)? == pilot.stamp(),
         "队列身份改变"
     );
+    let mut unfinished = None;
+    if let Some(f) = &book.active {
+        let job = book.jobs.get(&f.job).context("未登记任务")?;
+        ensure!(
+            f.mode == superloop_core::Mode::B
+                && job.state.mode == Some(f.mode)
+                && job.state.phase == Phase::Running
+                && !job.state.cancelled
+                && job.receipt.is_none()
+                && f.attempt == job.state.attempt
+                && !job.order.text.starts_with("project/"),
+            "当前尝试不能自动恢复"
+        );
+        unfinished = Some(f.run.as_str());
+    }
     ensure!(
         !book.frozen
             && book.jobs.values().all(|j| !j.state.frozen)
             && db.query_row(
-                "SELECT count(*)=?1 AND count(finished)=count(*) AND count(result)=count(*)
-                    AND count(*)=count(CASE WHEN json_extract(result,'$.run')=run
+                "SELECT count(*)=?1 AND count(*)-count(finished)=?2 AND count(*)=count(CASE
+                    WHEN run=?3 AND finished IS NULL AND result IS NULL THEN 1
+                    WHEN finished IS NOT NULL AND json_extract(result,'$.run')=run
                     AND json_extract(result,'$.status') IN ('pass','retry','cancelled') THEN 1 END)
                  FROM attempts",
-                [i64::try_from(book.launches)?],
+                rusqlite::params![
+                    i64::try_from(book.launches)?,
+                    unfinished.is_some(),
+                    unfinished
+                ],
                 |row| row.get::<_, bool>(0)
             )?,
         "执行结果未决，拒绝重启"
@@ -319,6 +339,9 @@ mod tests {
         let mut expected: Value =
             serde_json::from_str(include_str!("../../../../tests/pilot/monitor-v2.json"))?;
         expected["pid"] = json!(std::process::id());
+        expected["schema"] = json!(3);
+        expected["task"]["activity"]["revision"] = json!(1);
+        expected["task"]["activity"]["held_tokens"] = json!(0);
         expected["task"]["activity"]["events"] = json!([]);
         card["task"]["activity"]["started_ms"] = json!(1000);
         assert_eq!(card, expected);

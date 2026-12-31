@@ -25,9 +25,10 @@ def bind(path, script, run, role, variables):
     wrapper(path, HERE if role == "worker" else script, run, role, variables)
 
 
-def write(grant, env, args, proof):
+def write(grant, env, args, proof, *, launch=None):
     proof["system_prompt_sha256"] = buddy.digest(INSTRUCTIONS.encode())
-    return supervise(grant, env, [*args[:-1], "--system-prompt", INSTRUCTIONS, args[-1]], proof)
+    return supervise(grant, env, [*args[:-1], "--system-prompt", INSTRUCTIONS, args[-1]], proof,
+                     launch=launch)
 
 
 def cancel(signum, frame):

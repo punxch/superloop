@@ -1,5 +1,7 @@
 use super::*;
+mod pending;
 use Fact::*;
+pub(crate) use pending::resume;
 use rustix::process::{Pid, test_kill_process_group};
 use std::{
     os::unix::process::{CommandExt, ExitStatusExt},
@@ -82,11 +84,17 @@ fn verify_files(lab: &Lab) -> Result<()> {
 
 fn reopen(spec: &Value, send: mpsc::Sender<Value>) -> Result<Lab> {
     let (root, path, step) = setup(spec, send)?;
+    let lab = load_lab(root, path, step, false)?;
+    verify_files(&lab)?;
+    Ok(lab)
+}
+
+fn load_lab(root: PathBuf, path: PathBuf, step: step::Step, pending: bool) -> Result<Lab> {
     let v = path.join("vault");
     ensure!(v.canonicalize()? == v);
     let db = Connection::open_with_flags(
         v.join("supervisor.sqlite3"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;")?;
     let (revision, record): (i64, String) = db.query_row(
@@ -107,7 +115,12 @@ fn reopen(spec: &Value, send: mpsc::Sender<Value>) -> Result<Lab> {
     let mut tools = BTreeMap::new();
     let mut threads = BTreeSet::new();
     let mut calls = 0u64;
-    let job = spec["run"].as_str().unwrap().to_string();
+    let job = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("无运行编号")?
+        .to_owned();
+    step.check_binding(&path, &db)?;
     {
         let mut stmt = db.prepare("SELECT data FROM observations ORDER BY rowid")?;
         for raw in stmt.query_map([], |r| r.get::<_, String>(0))? {
@@ -139,7 +152,10 @@ fn reopen(spec: &Value, send: mpsc::Sender<Value>) -> Result<Lab> {
             }
         }
     }
-    ensure!(!tools.is_empty() && db.query_row("SELECT count(*)=?1 AND count(actual)=count(*) AND count(end)=count(*) AND max(exit)=0 AND sum(actual)<=500000 AND NOT EXISTS(SELECT 1 FROM proof) AND NOT EXISTS(SELECT 1 FROM trial_receipt) FROM calls",[i64::try_from(calls)?],|r|r.get::<_,bool>(0))?);
+    ensure!(!tools.is_empty() && db.query_row("SELECT count(*)=?1+?2 AND count(actual)=?1 AND count(end)=?1
+        AND count(exit)=?1 AND min(exit)=0 AND max(exit)=0 AND min(actual)>=0 AND sum(coalesce(actual,reserved))<=500000
+        AND NOT EXISTS(SELECT 1 FROM proof) AND NOT EXISTS(SELECT 1 FROM trial_receipt) FROM calls",
+        params![i64::try_from(calls)?,pending],|r|r.get::<_,bool>(0))?, "调用、预留或凭证冲突");
     let lab = Lab {
         root,
         path,
@@ -153,7 +169,6 @@ fn reopen(spec: &Value, send: mpsc::Sender<Value>) -> Result<Lab> {
         contract,
         step: Some(step),
     };
-    verify_files(&lab)?;
     Ok(lab)
 }
 
@@ -213,11 +228,16 @@ pub(crate) fn review(spec: &Value, tx: mpsc::Sender<Value>) -> Result<Value> {
     let mut inspect = Command::new(Kind::Inspect);
     inspect.mode = Some(Mode::B);
     lab.apply(inspect, inspection, Effect::PreserveEvidence)?;
-    lab.review(
-        "rereview",
-        &candidate,
-        vec![DelegationVerified, DeliveryVerified],
-    )?;
+    let record = pending::sealed_record(&lab)?;
+    if record.snapshot.state == delivery::State::Delivered {
+        pending::review_once(&mut lab, &record, true)?;
+    } else {
+        ensure!(
+            record.snapshot.review == Some(true) && result["review"]["accepted"] == true,
+            "未核实原复核答复"
+        );
+    }
+    pending::verified_review(&mut lab, &candidate)?;
     let path = lab.path.clone();
     let (facts, _) = lab.check_report(&path, false)?.context("验收中断")?;
     complete_report(&lab.state, facts)?;
@@ -249,6 +269,13 @@ pub(crate) fn verify(
             && Some(&report.binding.candidate_ref) == lab.state.candidate.as_ref()
             && Some(&report.binding.contract_ref) == lab.state.contract.as_ref()
     );
+    let record = pending::sealed_record(&lab)?;
+    delivery::authorize_repair(
+        &lab.db,
+        &record.binding,
+        delivery::Repair::Reverify,
+        &lab.ids().0,
+    )?;
     let decision = recover(
         &mut lab,
         vec![

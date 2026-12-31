@@ -75,6 +75,12 @@ impl Observed {
                     (e.at_ms / 1000, label)
                 })
                 .collect();
+            if s.delivery.is_some() {
+                self.events.push((
+                    s.elapsed_ms.unwrap_or(0) / 1000,
+                    s.delivery_label().to_owned(),
+                ));
+            }
             if s.status != Status::Busy || s.closing || s.paused_after {
                 self.events
                     .push((s.elapsed_ms.unwrap_or(0) / 1000, description(s)));
@@ -168,7 +174,7 @@ fn steps(mode: Mode) -> [Step; 5] {
                 role: "子 Agent",
                 icon: IconName::CodeXml,
                 detail: "在临时副本内编辑指定文件",
-                edge: "核验退出与候选文件 · 唤醒主控",
+                edge: "核验作者退出和候选文件",
                 model: Some("DeepSeek V4.1 Flash"),
                 access: "Read / Edit · 仅 units.py",
                 context: "临时副本 · 不继承主控对话",
@@ -217,7 +223,11 @@ fn steps(mode: Mode) -> [Step; 5] {
             detail: "新会话检查实际差异和公开测试",
             edge: "提交复核结果",
             model: codex,
-            access: "只读复核 · 禁止委派",
+            access: if mode == Mode::B {
+                "仅公开材料 · 无命令权限"
+            } else {
+                "只读复核 · 禁止委派"
+            },
             context: "差异与公开测试 · 无作者对话",
         },
         Step {
@@ -462,6 +472,7 @@ impl Dashboard {
         match s.status {
             Status::Busy if self.demo.as_ref().is_some_and(|d| !d.playing) => "演示暂停",
             Status::Blocked if self.demo.is_some() => "已隔离",
+            Status::Cancelling => "回收中",
             _ => s.status.label(),
         }
     }
@@ -570,14 +581,17 @@ impl Dashboard {
                     c,
                 ))
                 .child(metric(
-                    if s.settled_tokens.is_some() {
-                        "结算 Token"
-                    } else {
-                        "已计 Token"
-                    },
+                    "核准 Token",
                     tokens.map_or("—".into(), token_count),
                     c,
                 ))
+                .when_some(
+                    s.activity
+                        .as_ref()
+                        .and_then(|a| a.held_tokens)
+                        .filter(|n| *n > 0),
+                    |row, n| row.child(metric("预留 Token", token_count(n), c)),
+                )
         } else {
             metrics
                 .child(metric("排队", value(s.pending), c))
@@ -614,8 +628,8 @@ impl Dashboard {
         c: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let done = s.status == Status::Done
-            || s.node.is_some_and(|n| i < n) && (s.status == Status::Busy || self.demo.is_some());
+        let done = s.completed_stage(i);
+        let delegated = s.task.as_ref().is_some_and(|(_, mode)| *mode == Mode::B);
         let focus = !done && s.node == Some(i);
         let stopped = matches!(
             s.status,
@@ -669,7 +683,9 @@ impl Dashboard {
                 .child(bold(self.state_label(s), 12., color))
         } else {
             row(0.).child(text(
-                if stopped && s.node.is_some() {
+                if s.node.is_some_and(|n| i < n) {
+                    "未确认".to_owned()
+                } else if stopped && s.node.is_some() {
                     "未执行".to_owned()
                 } else if s.running && s.node.is_some() {
                     "待执行".into()
@@ -749,7 +765,9 @@ impl Dashboard {
                         .gap(px(18.))
                         .child(icon(IconName::ArrowDown, 16., edge_color))
                         .child(text(
-                            if focus && stopped {
+                            if i == 2 && delegated {
+                                s.delivery_label()
+                            } else if focus && stopped {
                                 "交接中止"
                             } else {
                                 step.edge
@@ -1199,11 +1217,13 @@ impl Dashboard {
                     .font_family("Menlo"),
                 )
                 .child(
-                    row(10.).child(text("模拟场景", 12., c.sub)).child(
+                    row(8.).child(
                         group(c)
                             .child(scenario("success", "成功", Scenario::Success, cx))
                             .child(scenario("cancel", "取消", Scenario::Cancel, cx))
-                            .child(scenario("mismatch", "异常", Scenario::Mismatch, cx)),
+                            .child(scenario("timeout", "超时", Scenario::Timeout, cx))
+                            .child(scenario("host-lost", "失联", Scenario::HostLost, cx))
+                            .child(scenario("mismatch", "缺证", Scenario::Mismatch, cx)),
                     ),
                 ),
         )

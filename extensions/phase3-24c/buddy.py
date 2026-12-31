@@ -1,5 +1,6 @@
 """One Bridge invocation, with CodeBuddy itself as the only project writer."""
 import fcntl
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -319,13 +320,26 @@ def account(events, interrupted=False):
     return json.dumps(result).encode(), receipt
 
 
-def supervise(grant, env, args, proof):
+def reap(proc):
+    # Only used with our own unreaped, synchronous start_new_session child.
+    # Its PID is still pinned even if it exited while a descendant kept stdout.
+    if proc.returncode is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+
+
+def supervise(grant, env, args, proof, *, launch=None):
     stream = [*args[:2], "stream-json", *args[3:]]
     cmd = command(grant.repo, env, WRITER) + [CLI, "--verbose", *stream]
     parent = os.getppid()
     deadline = time.monotonic() + 115
 
     def check():
+        if launch is not None:
+            launch.check()
         require(parent > 1 and os.getppid() == parent, "bridge_gone")
         require(time.monotonic() < deadline, "worker_timeout")
         require(time.time() < grant.permit["expires"], "expired")
@@ -335,9 +349,11 @@ def supervise(grant, env, args, proof):
     grant.check()
     proof.update(started_ns=time.time_ns())
     meter = None
-    with subprocess.Popen(cmd, cwd=grant.repo, env=env, start_new_session=True,
-                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL) as proc:
+    with launch.start("worker") if launch is not None else nullcontext():
+        proc = subprocess.Popen(cmd, cwd=grant.repo, env=env, start_new_session=True,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL)
+    with proc:
         try:
             try:
                 proof.update(pgid=proc.pid)
@@ -358,11 +374,12 @@ def supervise(grant, env, args, proof):
                     except subprocess.TimeoutExpired:
                         continue
             finally:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait()
+                reap(proc)
                 proof.update(ended_ns=time.time_ns(), exit=proc.returncode)
-                group_gone(proc.pid)
+                if launch is None:
+                    group_gone(proc.pid)
+                else:
+                    launch.closed("worker", proc.pid)
                 proof.update(writer_closed=True)
             check()
             require(proc.returncode == 0, "cli_exit")
@@ -373,7 +390,8 @@ def supervise(grant, env, args, proof):
             return raw
         except Rejected as exc:
             if (meter is not None and proof.get("writer_closed")
-                    and str(exc) in ("revoked", "worker_timeout", "interrupted")):
+                    and str(exc) in ("revoked", "worker_timeout", "interrupted", "expired", "owner_gone",
+                                     "bridge_gone", "execution_timeout")):
                 meter.recover(proc, proof)
             raise
 

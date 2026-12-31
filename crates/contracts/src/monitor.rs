@@ -1,7 +1,7 @@
 //! Display-only protocol. No commands, credentials, opaque provider strings or paths.
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA: u8 = 2;
+pub const SCHEMA: u8 = 3;
 pub const MAX_EVENTS: usize = 24;
 pub const MAX_MS: u64 = 86_400_000;
 
@@ -82,6 +82,45 @@ pub struct Activity {
     pub duration_ms: Option<u64>,
     pub parts: u8,
     pub events: Vec<Event>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<Delivery>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryState {
+    Pending,
+    Claimed,
+    Delivered,
+    Acknowledged,
+    Disposed,
+    Uncertain,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryReason {
+    NoChange,
+    AuthorFailed,
+    Cancelled,
+    Invalidated,
+    Uncertain,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Delivery {
+    pub part: u8,
+    pub state: DeliveryState,
+    pub version: u64,
+    pub review: Option<bool>,
+    pub reason: Option<DeliveryReason>,
 }
 
 impl Activity {
@@ -89,6 +128,7 @@ impl Activity {
         self.events
             .iter()
             .filter_map(|e| e.tokens)
+            .chain(self.failed_tokens)
             .reduce(|a, b| a.saturating_add(b))
     }
 
@@ -171,6 +211,45 @@ impl Activity {
             at = e.at_ms;
             prior = Some(e.stage);
         }
-        true
+        if self.revision.is_none() {
+            return self.held_tokens.is_none()
+                && self.failed_tokens.is_none()
+                && self.delivery.is_none();
+        }
+        if self.revision == Some(0)
+            || !matches!(self.held_tokens, Some(0 | 80_000 | 200_000))
+            || self.held_tokens == Some(200_000) && (!delegated || delegated_tokens != 0)
+            || self.failed_tokens.is_some_and(|n| {
+                !delegated
+                    || n == 0
+                    || n > 200_000
+                    || self.held_tokens != Some(0)
+                    || delegated_tokens != 0
+            })
+        {
+            return false;
+        }
+        let Some(d) = self.delivery else { return true };
+        use DeliveryState::*;
+        if !delegated
+            || d.part != part
+            || d.version == 0
+            || !self
+                .events
+                .iter()
+                .any(|e| e.part == part && e.stage == Dispatch)
+            || matches!(prior, Some(Seal | Verify)) && d.review != Some(true)
+            || (d.state == Acknowledged) != d.review.is_some()
+            || matches!(d.state, Pending | Claimed | Delivered | Acknowledged) && d.reason.is_some()
+        {
+            return false;
+        }
+        match d.state {
+            Pending => d.version == 1,
+            Claimed => d.version >= 2,
+            Delivered | Acknowledged => d.version >= 4,
+            Disposed => d.reason.is_some_and(|r| r != DeliveryReason::Uncertain),
+            Uncertain => d.reason == Some(DeliveryReason::Uncertain),
+        }
     }
 }

@@ -10,7 +10,9 @@ use std::{
     sync::{Arc, Mutex},
     time::Instant,
 };
-use superloop_contracts::monitor::{Activity, Event, MAX_EVENTS, Model, Stage};
+use superloop_contracts::monitor::{
+    Activity, Delivery, DeliveryReason, DeliveryState, Event, MAX_EVENTS, Model, Stage,
+};
 
 #[derive(Clone)]
 pub(crate) struct Recorder(Arc<Mutex<State>>);
@@ -23,6 +25,11 @@ struct State {
 }
 
 impl State {
+    fn changed(&mut self) {
+        self.dirty = true;
+        self.trace.revision = Some(self.trace.revision.unwrap_or_default() + 1);
+    }
+
     fn elapsed(&self) -> u64 {
         self.start.elapsed().as_millis() as u64
     }
@@ -36,7 +43,7 @@ impl State {
                 tokens: None,
                 model: None,
             });
-            self.dirty = true;
+            self.changed();
         }
     }
 }
@@ -53,8 +60,41 @@ impl Recorder {
                 duration_ms: None,
                 parts: 0,
                 events: vec![],
+                revision: Some(1),
+                held_tokens: Some(0),
+                failed_tokens: None,
+                delivery: None,
             },
         })))
+    }
+
+    pub(crate) fn delivery(&self, snapshot: super::delivery::Snapshot) {
+        if let Ok(mut v) = self.0.lock()
+            && v.trace.duration_ms.is_none()
+        {
+            use super::delivery::{Reason, State};
+            v.trace.delivery = Some(Delivery {
+                part: v.part,
+                version: snapshot.version,
+                review: snapshot.review,
+                state: match snapshot.state {
+                    State::Pending => DeliveryState::Pending,
+                    State::Claimed => DeliveryState::Claimed,
+                    State::Delivered => DeliveryState::Delivered,
+                    State::Acknowledged => DeliveryState::Acknowledged,
+                    State::Disposed => DeliveryState::Disposed,
+                    State::Uncertain => DeliveryState::Uncertain,
+                },
+                reason: snapshot.reason.map(|r| match r {
+                    Reason::NoChange => DeliveryReason::NoChange,
+                    Reason::AuthorFailed => DeliveryReason::AuthorFailed,
+                    Reason::Cancelled => DeliveryReason::Cancelled,
+                    Reason::Invalidated => DeliveryReason::Invalidated,
+                    Reason::Uncertain => DeliveryReason::Uncertain,
+                }),
+            });
+            v.changed();
+        }
     }
 
     pub(crate) fn dirty(&self) -> bool {
@@ -79,8 +119,10 @@ impl Recorder {
             && (1..=2).contains(&parts)
             && (1..=parts).contains(&part)
         {
+            v.trace.delivery = None;
             v.part = part as u8;
             v.trace.parts = parts as u8;
+            v.changed();
         }
     }
 
@@ -89,7 +131,7 @@ impl Recorder {
             && v.trace.duration_ms.is_none()
         {
             v.trace.duration_ms = Some(v.elapsed());
-            v.dirty = true;
+            v.changed();
         }
     }
 
@@ -105,7 +147,23 @@ impl Recorder {
             "verify" => Verify,
             _ => return,
         };
-        if let Ok(mut v) = self.0.lock() {
+        if let Ok(mut v) = self.0.lock()
+            && v.trace.duration_ms.is_none()
+        {
+            // Delivery retests on a clean copy are part of the same verification.
+            if stage == Verify && v.trace.events.last().is_some_and(|e| e.stage == Verify) {
+                return;
+            }
+            // A resumed candidate is sealed before the separate review. Its
+            // public completion card is emitted only after that review passes.
+            if stage == Seal && v.trace.delivery.is_some_and(|d| d.review.is_none()) {
+                return;
+            }
+            v.trace.held_tokens = Some(match stage {
+                Dispatch => 200_000,
+                Scope | Review | Author => 80_000,
+                _ => 0,
+            });
             let ms = v.elapsed();
             v.push(stage, ms);
         }
@@ -161,6 +219,36 @@ impl Recorder {
         }
     }
 
+    pub(super) fn recovered_writer(&self, sender: &Value, writer: &Value) {
+        if let Ok(mut v) = self.0.lock()
+            && let (Some(first), Some(author)) = (usage(sender), usage(writer))
+            && let Some(last) = v.trace.events.last_mut()
+            && last.stage == Stage::Dispatch
+            && last.tokens.is_none()
+        {
+            measure(last, sender, first);
+            let ms = v.elapsed();
+            v.push(Stage::Edit, ms);
+            if let Some(last) = v.trace.events.last_mut() {
+                measure(last, writer, author);
+            }
+            v.push(Stage::Handoff, ms);
+            v.trace.held_tokens = Some(0);
+        }
+    }
+
+    pub(super) fn failed_usage(&self, tokens: u64) {
+        if let Ok(mut v) = self.0.lock()
+            && v.trace.duration_ms.is_none()
+            && v.trace.held_tokens == Some(200_000)
+            && (1..=200_000).contains(&tokens)
+        {
+            v.trace.failed_tokens = Some(tokens);
+            v.trace.held_tokens = Some(0);
+            v.changed();
+        }
+    }
+
     pub(super) fn settled(
         &self,
         action: &str,
@@ -177,8 +265,12 @@ impl Recorder {
             if let Some(last) = v.trace.events.last_mut()
                 && actual > 0
             {
+                if action == "rereview" && last.stage == Stage::Review {
+                    last.stage = Stage::Wake;
+                }
                 measure(last, body, actual);
-                v.dirty = true;
+                v.trace.held_tokens = Some(0);
+                v.changed();
             }
             return;
         }
@@ -224,6 +316,7 @@ impl Recorder {
             return;
         }
         v.trace.events.truncate(index + 1);
+        v.trace.held_tokens = Some(0);
         measure(&mut v.trace.events[index], &body["dispatch"], first);
         for (stage, ms, role, tokens) in [
             (Edit, claimed, "writer", author),
@@ -294,6 +387,58 @@ mod tests {
         body["writer"]["exit"] = json!(0);
         body["bridge"] = json!({"outcome":"completed","invocation_id":"private-id"});
         body
+    }
+
+    #[test]
+    fn flight_projection_keeps_delivery_separate_from_measurement_and_resets_for_next_part() {
+        use super::super::delivery;
+        let recorder = Recorder::new("flight");
+        recorder.component(1, 2);
+        recorder.begin("scope");
+        recorder.settled("scope", &turn("gpt-5.4", 9), 10, 1, 2);
+        recorder.begin("delegate");
+        let card = || json!(recorder.snapshot("flight", true, true).unwrap());
+        let before = card();
+        assert_eq!(before["held_tokens"], 200_000);
+        assert!(before["delivery"].is_null());
+        recorder.delivery(delivery::Snapshot {
+            state: delivery::State::Acknowledged,
+            review: Some(true),
+            reason: None,
+            version: 4,
+        });
+        recorder.settled("delegate", &result(), 60, 1, 9);
+        recorder.begin("seal");
+        recorder.begin("verify");
+        let first = card();
+        assert_eq!(
+            first["delivery"],
+            json!({"part":1,"state":"acknowledged","review":true,
+            "reason":null,"version":4})
+        );
+        assert_eq!(first["held_tokens"], 0);
+        assert_eq!(first, card());
+        recorder.component(2, 2);
+        recorder.begin("scope");
+        let next = card();
+        assert!(next["delivery"].is_null());
+        assert!(next["revision"].as_u64().unwrap() > first["revision"].as_u64().unwrap());
+    }
+
+    #[test]
+    fn settled_failure_does_not_count_the_reservation_or_invent_a_successful_turn() {
+        let recorder = Recorder::new("flight");
+        recorder.begin("scope");
+        recorder.settled("scope", &turn("gpt-5.4", 9), 10, 1, 2);
+        recorder.begin("delegate");
+        recorder.failed_usage(45);
+        recorder.failed_usage(45);
+        recorder.finish();
+        let card = recorder.snapshot("flight", true, false).unwrap();
+        assert_eq!(card.measured(), Some(55));
+        assert_eq!(card.held_tokens, Some(0));
+        assert_eq!(card.events.last().unwrap().stage, Dispatch);
+        assert!(card.delivery.is_none());
     }
 
     #[test]

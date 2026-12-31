@@ -2,6 +2,49 @@ use super::*;
 use Fact::*;
 const BRIDGE: &str = "releases/0.3.4/vendor/bridge/mcp-server/dist/src/server.js";
 
+// The bridge rounds its timestamps down to milliseconds. Validate that it
+// covered this writer before letting a fresh review consume the candidate.
+pub(super) fn handoff_usage(run: &str, handoff: &Value, writer: &Value) -> Result<u64> {
+    let bridge = &handoff["bridge"];
+    let sender = &handoff["dispatch"];
+    let ns = |v: &Value| v.as_u64().context("缺少交接时序");
+    let claim = ns(&handoff["claimed_ns"])?;
+    ensure!(
+        sender["thread"].as_str().is_some_and(|s| !s.is_empty())
+            && handoff["invocation_id"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+            && bridge["invocation_id"] == handoff["invocation_id"]
+            && bridge["task_label"] == format!("sl324-{}", run.to_lowercase())
+            && bridge["outcome"] == "completed"
+            && bridge["changed_files"] == 1
+            && claim / 1_000_000 <= ns(&bridge["started_ns"])? / 1_000_000
+            && claim.max(ns(&bridge["started_ns"])?) <= ns(&writer["started_ns"])?
+            && ns(&writer["started_ns"])? < ns(&writer["ended_ns"])?
+            && ns(&writer["ended_ns"])? <= ns(&bridge["ended_ns"])?.saturating_add(1_000_000),
+        "交接与桥接记录不符"
+    );
+    let count = |row: &Value| -> Result<u64> {
+        let usage = &row["usage"];
+        let input = usage["input_tokens"].as_u64().context("缺少输入计量")?;
+        let output = usage["output_tokens"].as_u64().context("缺少输出计量")?;
+        ensure!(
+            output > 0
+                && usage
+                    .get("cached_input_tokens")
+                    .is_none_or(|v| v.as_u64().is_some_and(|n| n <= input))
+        );
+        input.checked_add(output).context("计量溢出")
+    };
+    let first = count(sender)?;
+    let actual = first.checked_add(count(writer)?).context("计量溢出")?;
+    ensure!(
+        sender["usage"]["cached_input_tokens"].is_u64() && first <= 40_000 && actual <= 120_000,
+        "缺少复核余量"
+    );
+    Ok(actual)
+}
+
 pub(super) fn inspect(leader: &Value, candidate: &str) -> Result<Vec<Fact>> {
     let b = &leader["bridge"];
     let w = &leader["writer"];
@@ -32,7 +75,7 @@ pub(super) fn inspect(leader: &Value, candidate: &str) -> Result<Vec<Fact>> {
         ns(&b["started_ns"])? <= ns(&w["started_ns"])?
             && ns(&w["started_ns"])? < ns(&w["ended_ns"])?
     );
-    if ns(&w["ended_ns"])? > ns(&b["ended_ns"])? + 1_000_000
+    if ns(&w["ended_ns"])? > ns(&b["ended_ns"])?.saturating_add(1_000_000)
         || ns(&b["ended_ns"])? > ns(&commands[0]["started_ns"])?
         || ns(&commands[0]["ended_ns"])? > ns(&commands[1]["started_ns"])?
     {

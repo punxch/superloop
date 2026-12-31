@@ -1,12 +1,15 @@
 //! A deterministic playback cursor. No task handles, file access or executor.
 use crate::monitor::{Mode, Snapshot, Status};
 use std::time::Duration;
+use superloop_contracts::monitor::{Delivery, DeliveryReason, DeliveryState};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Scenario {
     #[default]
     Success,
     Cancel,
+    Timeout,
+    HostLost,
     Mismatch,
 }
 
@@ -17,6 +20,7 @@ pub struct Event {
     pub title: &'static str,
     pub tokens: u32,
     pub status: Status,
+    delivery: Option<DeliveryState>,
 }
 
 fn event(at: u64, node: usize, title: &'static str, tokens: u32) -> Event {
@@ -26,6 +30,7 @@ fn event(at: u64, node: usize, title: &'static str, tokens: u32) -> Event {
         title,
         tokens,
         status: Status::Busy,
+        delivery: None,
     }
 }
 
@@ -49,15 +54,35 @@ fn script(mode: Mode, scenario: Scenario) -> Vec<Event> {
             event(16, 2, "写入临时副本中的 units.py", 0),
         ]),
     }
-    if scenario == Cancel {
+    if matches!(scenario, Cancel | Timeout | HostLost) {
+        let (cause, end) = match scenario {
+            Timeout => (
+                "执行超时，停止新调用并回收进程",
+                "缺少用量终态，保留预留并核对",
+            ),
+            HostLost => (
+                "宿主失联，停止新调用并回收进程",
+                "无法确认写锁释放，隔离执行位",
+            ),
+            _ => ("收到取消，撤销许可并等待退出", "忽略迟到结果，释放执行位"),
+        };
         events.extend([
             Event {
                 status: Status::Cancelling,
-                ..event(19, 2, "收到取消，撤销许可并等待退出", 0)
+                ..event(19, 2, cause, 0)
             },
             Event {
-                status: Status::Cancelled,
-                ..event(23, 2, "忽略迟到结果，释放执行位", 0)
+                status: if scenario == Cancel {
+                    Status::Cancelled
+                } else {
+                    Status::Blocked
+                },
+                delivery: Some(if scenario == Cancel {
+                    DeliveryState::Disposed
+                } else {
+                    DeliveryState::Uncertain
+                }),
+                ..event(23, 2, end, 0)
             },
         ]);
         return events;
@@ -66,16 +91,32 @@ fn script(mode: Mode, scenario: Scenario) -> Vec<Event> {
     if scenario == Mismatch {
         events.push(Event {
             status: Status::Blocked,
-            ..event(23, 2, "候选摘要不符，隔离任务并停止", 0)
+            delivery: Some(DeliveryState::Uncertain),
+            ..event(23, 2, "候选凭据不足，隔离任务并停止", 0)
         });
         return events;
     }
-    events.push(match mode {
-        Mode::B => event(23, 3, "核验通过，主动唤醒只读主控", 264),
-        Mode::A => event(23, 3, "封存候选，开启独立复核", 264),
-    });
+    if mode == Mode::B {
+        events.last_mut().unwrap().delivery = Some(DeliveryState::Pending);
+        events.push(Event {
+            delivery: Some(DeliveryState::Claimed),
+            ..event(21, 2, "主控领取本次投递", 0)
+        });
+        events.push(Event {
+            delivery: Some(DeliveryState::Delivered),
+            ..event(23, 3, "唤醒只读主控，复核材料已送达", 264)
+        });
+    } else {
+        events.push(event(23, 3, "封存候选，开启独立复核", 264));
+    }
+    events.push(event(27, 3, "新会话核对差异与公开测试", 596));
+    if mode == Mode::B {
+        events.push(Event {
+            delivery: Some(DeliveryState::Acknowledged),
+            ..event(29, 3, "确认主控答复，复核通过", 0)
+        });
+    }
     events.extend([
-        event(27, 3, "新会话核对差异与公开测试", 596),
         event(31, 4, "监督器独立验收并核对凭证", 0),
         Event {
             status: Status::Done,
@@ -142,8 +183,31 @@ impl Demo {
 
     pub fn snapshot(&self) -> Snapshot {
         let e = self.current();
+        let delivery = self
+            .history()
+            .iter()
+            .rev()
+            .find_map(|event| event.delivery)
+            .filter(|_| self.mode == Mode::B)
+            .map(|state| Delivery {
+                state,
+                part: 0,
+                version: match state {
+                    DeliveryState::Claimed => 2,
+                    DeliveryState::Delivered => 4,
+                    DeliveryState::Acknowledged => 5,
+                    _ => 1,
+                },
+                review: (state == DeliveryState::Acknowledged).then_some(true),
+                reason: match state {
+                    DeliveryState::Disposed => Some(DeliveryReason::Cancelled),
+                    DeliveryState::Uncertain => Some(DeliveryReason::Uncertain),
+                    _ => None,
+                },
+            });
         Snapshot {
             status: e.status,
+            delivery,
             node: Some(e.node),
             hint: Some(e.title),
             running: matches!(e.status, Status::Busy | Status::Cancelling),
@@ -211,6 +275,31 @@ impl Demo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synthetic_timeout_owner_loss_and_missing_evidence_never_reach_review_or_a_receipt() {
+        for scenario in [Scenario::Timeout, Scenario::HostLost, Scenario::Mismatch] {
+            let mut demo = Demo::new(Mode::B, scenario);
+            demo.seek(demo.duration());
+            let frame = demo.snapshot();
+            assert_eq!(frame.status, Status::Blocked);
+            assert!(frame.window.is_none());
+            assert_eq!(frame.node, Some(2));
+            assert_eq!(frame.delivery.unwrap().state, DeliveryState::Uncertain);
+            assert!(!demo.history().iter().any(|e| e.node >= 3));
+        }
+        let mut demo = Demo::new(Mode::B, Scenario::Success);
+        for (at, state) in [
+            (20, DeliveryState::Pending),
+            (21, DeliveryState::Claimed),
+            (23, DeliveryState::Delivered),
+            (29, DeliveryState::Acknowledged),
+        ] {
+            demo.seek(at);
+            assert_eq!(demo.snapshot().delivery.unwrap().state, state);
+            assert_eq!(demo.snapshot().status, Status::Busy);
+        }
+    }
 
     #[test]
     fn only_verified_success_reaches_review_and_receipt() {

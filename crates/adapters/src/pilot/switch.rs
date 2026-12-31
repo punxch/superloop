@@ -214,6 +214,13 @@ fn reconcile(base: &Path, new_sha: &str, isolated: Option<&str>) -> Result<Value
         }
         windows[w] = json!({"manifest":build,"pin":pin,"requests":manifest["requests"],
             "operations":manifest["operations"],"receipts":manifest["receipts"]});
+        if let Some(deliveries) = manifest.get("deliveries") {
+            ensure!(
+                manifest["schema"] == 2 && deliveries.is_object(),
+                "投递备份版本不符"
+            );
+            windows[w]["deliveries"] = deliveries.clone();
+        }
     }
     Ok(windows)
 }

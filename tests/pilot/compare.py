@@ -39,8 +39,23 @@ def stages(lead):
         split = lead.get("dispatch_stage_count")
         require(type(split) is int and 0 < split < len(records), "missing dispatch boundary")
         sent, review = records[:split], records[split:]
-        require(actions(sent) in (["delegate"], ["delegate", "final"])
-                and actions(review) == ["diff", "public", "final"], "stage order")
+        require(actions(sent) in (["delegate"], ["delegate", "final"]), "dispatch stages")
+        if "material" in lead["review"]:
+            material = lead["review"]["material"]
+            checks = lead["evidence"]
+            require(material["version"] == 1
+                    and [(c["owner"], c["kind"], c["exit"]) for c in checks]
+                    == [("host", "diff", 0), ("host", "public", 0)]
+                    and material["diff_ref"] == checks[0]["output_sha256"]
+                    and sent[-1]["at_ns"] <= lead["wake_ns"] <= checks[0]["started_ns"]
+                    <= checks[0]["ended_ns"] <= checks[1]["started_ns"] <= checks[1]["ended_ns"]
+                    <= lead["review"]["started_ns"]
+                    and lead["review"]["started_ns"] // 1_000_000 <= review[0]["at_ns"] // 1_000_000
+                    and review[-1]["at_ns"] <= lead["review"]["ended_ns"]
+                    and actions(review) == ["final"]
+                    and not any("discovery" in row["stage"] for row in review), "host review")
+        else:
+            require(actions(review) == ["diff", "public", "final"], "stage order")
         require(total(sent) == lead.get("dispatch", {}).get("usage")
                 and total(review) == lead.get("review", {}).get("usage"), "turn total")
     else:

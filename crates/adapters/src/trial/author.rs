@@ -23,6 +23,9 @@ impl Lab {
        "dev":target.dev(),"ino":target.ino(),"baseline_mtime_ns":ns(target.mtime(),target.mtime_nsec()),
        "public_dev":public.dev(),"public_ino":public.ino(),"public_mtime_ns":ns(public.mtime(),public.mtime_nsec()),
        "public_ctime_ns":ns(public.ctime(),public.ctime_nsec())});
+        if self.step.is_some() && mode == Mode::B {
+            permit["supervisor"] = json!(std::process::id());
+        }
         if let Some(parent) = self.step.as_ref().and_then(step::Step::project_run) {
             ensure!(
                 mode == Mode::B

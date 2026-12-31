@@ -1,0 +1,118 @@
+"""Only local executables. The silent process revokes its own project after forking."""
+import asyncio
+import fcntl
+import json
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions/pilot/scoped"))
+import dispatch
+
+
+class Runtime(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.run = self.root / "component"
+        self.repo = self.run / "repo"
+        self.vault = self.run / "vault"
+        project = self.root / "project/vault"
+        for folder in (project, self.repo, self.vault):
+            folder.mkdir(parents=True)
+        info = project.stat()
+        permit = dict(project=dict(run="project", dev=info.st_dev, ino=info.st_ino),
+                      expires=time.time() + 120)
+        self.grant = SimpleNamespace(run=self.run, vault=self.vault, repo=self.repo, permit=permit,
+            refs=dict(permit_ref="permit"), check=lambda baseline=True: None)
+        self.env = dict(HOME=str(self.run))
+        self.fake = self.run / "silent"
+        self.fake.write_text(f"""#!{sys.executable} -IBS
+import os, signal, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+child = os.fork()
+if child:
+    Path({str(self.run / "pids")!r}).write_text(f'{{os.getpid()}} {{child}}')
+    Path({str(project / "cancel")!r}).touch()
+time.sleep(5)
+""")
+        self.fake.chmod(0o700)
+
+    def assert_reaped(self):
+        for pid in (self.run / "pids").read_text().split():
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(pid), 0)
+
+    def test_project_cancel_reaps_silent_sender_and_descendants(self):
+        with patch.object(dispatch.codex, "CODEX", self.fake):
+            with self.assertRaisesRegex(dispatch.buddy.Rejected, "revoked"):
+                dispatch.turn(self.repo, self.env, "offline", review=False, launch=dispatch.Launch(self.grant))
+        self.assert_reaped()
+
+    def test_writer_can_only_report_closed_after_its_descendant_exits(self):
+        proof = {}
+        (self.vault / "editor-intent.json").write_text(json.dumps(
+            dict(**self.grant.refs, role="editor", spent=123)))
+        with patch.object(dispatch.buddy, "command", return_value=[self.fake]):
+            with self.assertRaisesRegex(dispatch.buddy.Rejected, "revoked"):
+                dispatch.buddy.supervise(self.grant, self.env, [], proof, launch=dispatch.Launch(self.grant))
+        self.assertTrue(proof["writer_closed"])
+        self.assert_reaped()
+
+    def test_too_little_time_for_review_and_cleanup_stops_before_sender(self):
+        with (patch.object(dispatch.codex, "CODEX", self.fake),
+              patch.object(time, "time", return_value=self.grant.permit["expires"] - 1)):
+            with self.assertRaisesRegex(dispatch.buddy.Rejected, "execution_timeout"):
+                dispatch.turn(self.repo, self.env, "offline", review=False, launch=dispatch.Launch(self.grant))
+        self.assertFalse((self.run / "pids").exists())
+
+    def test_execution_timeout_reaps_a_running_turn_without_a_cancellation(self):
+        self.fake.write_text(self.fake.read_text().replace(
+            str(self.root / "project/vault/cancel"), str(self.run / "advance")))
+        expires = self.grant.permit["expires"]
+        def now():
+            return expires - (59 if (self.run / "advance").exists() else 120)
+        with patch.object(dispatch.codex, "CODEX", self.fake), patch.object(time, "time", side_effect=now):
+            with self.assertRaisesRegex(dispatch.buddy.Rejected, "execution_timeout"):
+                dispatch.turn(self.repo, self.env, "offline", review=False, launch=dispatch.Launch(self.grant))
+        self.assert_reaped()
+
+    def test_writer_does_not_start_if_dispatch_spent_the_review_reserve(self):
+        (self.vault / "editor-intent.json").write_text(json.dumps(
+            dict(**self.grant.refs, role="editor", spent=40_001)))
+        with patch.object(dispatch.buddy, "command", return_value=[self.fake]):
+            with self.assertRaisesRegex(dispatch.rack.Rejected, "budget_exhausted"):
+                dispatch.buddy.supervise(self.grant, self.env, [], {}, launch=dispatch.Launch(self.grant))
+        self.assertFalse((self.run / "pids").exists())
+
+    def test_bridge_wakes_on_revoke_even_without_exit_or_output(self):
+        self.fake.write_text(self.fake.read_text().replace(
+            "if child:", "if child:\n    signal.signal(signal.SIGTERM, signal.SIG_DFL)"))
+        with patch.object(dispatch.rack, "NODE", self.fake):
+            with self.assertRaisesRegex(dispatch.buddy.Rejected, "revoked"):
+                asyncio.run(dispatch.edit(self.run, self.env, launch=dispatch.Launch(self.grant)))
+        self.assert_reaped()
+
+    def test_review_stops_when_supervisor_drops_ownership_with_pid_still_alive(self):
+        self.grant.permit["supervisor"] = os.getpid()
+        owner = self.vault / "owner.lock"
+        owner.write_text("permit")
+        self.fake.write_text(self.fake.read_text().replace(
+            str(self.root / "project/vault/cancel"), str(self.run / "release")))
+        with (owner.open() as lock, patch.object(dispatch.codex, "CODEX", self.fake),
+              patch.object(dispatch, "review_command", create=True, return_value=[self.fake])):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            check = os.getppid
+            def drop_owner():
+                if (self.run / "release").exists():
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                return check()
+            with patch.object(os, "getppid", side_effect=drop_owner):
+                with self.assertRaisesRegex(dispatch.buddy.Rejected, "owner_gone"):
+                    dispatch.turn(self.repo, self.env, "offline", review=True, launch=dispatch.Launch(self.grant))
+        self.assert_reaped()

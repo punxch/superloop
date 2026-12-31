@@ -13,6 +13,11 @@ use std::{
 use superloop_app::desk::{Book, Flight};
 use superloop_contracts::desk::identifier;
 
+#[path = "delivery_backup.rs"]
+mod deliveries;
+#[cfg(test)]
+#[path = "delivery_backup_tests.rs"]
+mod delivery_tests;
 #[path = "interrupted.rs"]
 mod interrupted;
 #[path = "project_backup.rs"]
@@ -74,7 +79,7 @@ fn rows(db: &Connection, query: &str) -> rusqlite::Result<Vec<Vec<rusqlite::type
 }
 
 pub(crate) fn audit(db: &Connection, window: &str, status: Option<&Value>) -> Result<Book> {
-    replay(db, window, status, None)
+    replay(db, window, status, None, false)
 }
 
 // Only live windows have the original sequence of task cards. A restored copy
@@ -85,7 +90,13 @@ pub(crate) fn audit_live(
     status: Option<&Value>,
     dir: &Path,
 ) -> Result<Book> {
-    replay(db, window, status, Some(dir))
+    replay(db, window, status, Some(dir), false)
+}
+
+// Only the live supervisor may recover an active attempt. Archive and
+// rollback readers continue to require a completely quiescent window.
+pub(crate) fn audit_restarting(db: &Connection, window: &str, dir: &Path) -> Result<Book> {
+    replay(db, window, None, Some(dir), true)
 }
 
 fn replay(
@@ -93,6 +104,7 @@ fn replay(
     window: &str,
     status: Option<&Value>,
     live: Option<&Path>,
+    restarting: bool,
 ) -> Result<Book> {
     let mut replay = Store::open(Path::new(":memory:"), window.into())?;
     let schema = "SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY name";
@@ -188,7 +200,7 @@ fn replay(
     }
     let book = &replay.book;
     ensure!(
-        book.seq > 0 && closed == status.is_some() && book.active.is_none(),
+        book.seq > 0 && closed == status.is_some() && (restarting || book.active.is_none()),
         "窗口状态不一致"
     );
     if let Some(dir) = rejection_window
@@ -342,7 +354,13 @@ fn export_run(
         let records = if offline {
             serde_json::from_slice(&read(&ledger)?)?
         } else {
-            calls(&stopped_db(&ledger)?)?
+            let db = stopped_db(&ledger)?;
+            if evidence.get("completion_delivery").is_some() {
+                project::verify_journal(&db, &evidence)?;
+            } else {
+                deliveries::compare(&db, &evidence)?;
+            }
+            calls(&db)?
         };
         if complete {
             let observed = observed_calls(&evidence)?;
@@ -373,6 +391,13 @@ fn export_run(
     }
     if !evidence.is_null() {
         ensure!(evidence["unsettled"] == json!(pending), "未结算调用不一致");
+    }
+    if evidence.get("completion_delivery").is_some() {
+        ensure!(f.mode == superloop_core::Mode::B);
+        let permit = read(&src.join("vault/permit.json"))?;
+        deliveries::record(index, run, None, &evidence, &permit)?;
+        write(&dest.join("vault/permit.json"), &permit)?;
+        hashes.insert("vault/permit.json", hash(&permit));
     }
     if complete {
         ensure!(
@@ -652,7 +677,7 @@ pub(super) fn restore(backup: &Path, window: &str, digest: &str, output: &Path) 
     let bytes = read(&backup.join("manifest.json"))?;
     ensure!(hash(&bytes) == digest, "备份索引摘要不符");
     let expected: Value = serde_json::from_slice(&bytes)?;
-    ensure!(expected["window"] == window && expected["schema"] == 1);
+    ensure!(expected["window"] == window && matches!(expected["schema"].as_u64(), Some(1 | 2)));
     let reply = build(
         backup,
         &backup.join("runs"),
@@ -673,11 +698,15 @@ mod tests {
     use tempfile::TempDir;
 
     fn queue() -> Result<(TempDir, Store)> {
+        queue_with("A")
+    }
+
+    fn queue_with(mode: &str) -> Result<(TempDir, Store)> {
         let dir = TempDir::new()?;
         let mut store = Store::open(&dir.path().join("queue.sqlite3"), "pilot".into())?;
         store.commit("open", json!({}), Book::default())?;
         let req = json!({"protocol_version":1,"session":"local","window":"pilot","request_id":"one",
-            "op":{"type":"submit","order":{"name":"甲","text":"逐项限幅","mode":"A","steps":[{"limit":13}]}}});
+            "op":{"type":"submit","order":{"name":"甲","text":"逐项限幅","mode":mode,"steps":[{"limit":13}]}}});
         store.accept("one.txt", serde_json::from_value(req)?, &Ready::default())?;
         Ok((dir, store))
     }
@@ -761,13 +790,18 @@ mod tests {
     }
 
     fn claimed() -> Result<(TempDir, Store, Flight)> {
-        let (dir, mut store) = queue()?;
+        claimed_with("A")
+    }
+
+    pub(super) fn claimed_with(mode: &str) -> Result<(TempDir, Store, Flight)> {
+        let (dir, mut store) = queue_with(mode)?;
         let mut next = store.book.clone();
         let f = next
             .claim(
                 "pilot",
                 &Ready {
                     a: true,
+                    b: true,
                     ..Default::default()
                 },
             )

@@ -156,8 +156,14 @@ def delegate(run, temp):
     start, end = activity[0], activity[-1]
     need(start["stage"] == "STARTED" and start["policy"] == "read-only", "rack_start")
     need(process.returncode == 0 and end["stage"] == "EXIT" and end["status"] == "completed"
-         and end["exit"] == 0 and end["ack"] is True, "rack_exit")
+         and end["exit"] == 0, "rack_exit")
     leader = load(temp / "leader.json")
+    if load(temp / "input.json").get("review_protocol") == "host-v1":
+        accepted = leader["review"]["accepted"]
+        need(type(accepted) is bool and end["ack"] is accepted
+             and end.get("rejected", False) is (not accepted), "rack_exit")
+    else:
+        need(end["ack"] is True, "rack_exit")
     calls = [r for r in lines(temp / "bridge.jsonl") if r["operation"] == "execute"]
     need(len(calls) == 1, "bridge_count")
     b = calls[0]
@@ -169,7 +175,7 @@ def delegate(run, temp):
          <= after + 1_000_000 and after <= leader["evidence"][0]["started_ns"], "role_order")
     bridge = dict(started_ns=before, ended_ns=after, invocation_id=b["invocation_id"], task_label=label,
                   outcome=b["outcome"], changed_files=b["changed_files"])
-    return dict(**leader, role="delegate", session=start["sessionId"], ack=True, bridge=bridge,
+    return dict(**leader, role="delegate", session=start["sessionId"], ack=end["ack"], bridge=bridge,
                 writer=writer, files=permit["files"])
 
 

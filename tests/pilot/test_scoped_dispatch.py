@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -32,9 +33,12 @@ class Dispatch(unittest.TestCase):
             config = tomllib.loads((self.temp / "leader/.codex/config.toml").read_text())
             self.assertNotIn("mcp_servers", config)
             self.assertFalse(config["permissions"]["public"]["network"]["enabled"])
-            self.assertEqual(set(config["permissions"]["public"]["filesystem"].values()), {"read"})
-            self.assertNotIn(str(self.temp), str(config["permissions"]))
-            for key in ("apps", "plugins", "browser_use", "computer_use", "external_agent_memory_import"):
+            self.assertEqual(config["permissions"]["public"]["filesystem"],
+                             {":minimal": "read", str(self.temp / "review-empty"): "read"})
+            self.assertNotIn(str(self.run / "repo"), str(config))
+            self.assertEqual(config["web_search"], "disabled")
+            for key in ("apps", "plugins", "browser_use", "computer_use", "external_agent_memory_import",
+                        "shell_tool", "unified_exec"):
                 self.assertFalse(config["features"][key])
             sender = tomllib.loads((self.temp / "sender/.codex/config.toml").read_text())
             self.assertEqual(config["project_doc_max_bytes"], 0)
@@ -115,7 +119,8 @@ class Completion(unittest.IsolatedAsyncioTestCase):
         self.vault.mkdir()
         self.repo.mkdir()
         self.label = "sl324-" + self.run.name.lower()
-        self.refs = dict(epoch=1, call_id="c", operation_id="op", permit_ref="permit")
+        self.refs = dict(epoch=1, call_id="c", operation_id="op", permit_ref="permit",
+                         public_ref="public", baseline_ref="original", contract_ref="contract")
         self.grant = SimpleNamespace(run=self.run, vault=self.vault, repo=self.repo, refs=self.refs,
             diff=lambda: b"diff --git a/units.py b/units.py\n",
             permit=dict(mode="B", job_id=self.run.name, baseline_ref="original"))
@@ -127,8 +132,9 @@ class Completion(unittest.IsolatedAsyncioTestCase):
         self.actor = self.enterContext(patch.object(dispatch.buddy, "Grant", return_value=self.grant))
         self.enterContext(patch.object(dispatch.buddy, "group_gone"))
         self.enterContext(patch.object(dispatch.delegate.variant, "load_step", return_value=SimpleNamespace(limit=9)))
-        self.enterContext(patch.object(dispatch.codex, "audit_commands", return_value=[]))
+        self.enterContext(patch.object(dispatch, "public_check", return_value=b"SL324_PUBLIC_OK\n"))
         self.enterContext(patch.object(dispatch, "turn", side_effect=self.turn))
+        self.enterContext(patch.object(dispatch, "request_review", side_effect=self.approve))
         self.original_edit = dispatch.edit
         self.enterContext(patch.object(dispatch, "edit", side_effect=self.edit))
         self.calls = []
@@ -136,15 +142,22 @@ class Completion(unittest.IsolatedAsyncioTestCase):
         self.release = asyncio.Event()
         self.fault = None
 
+    async def approve(self, launch, audit, diff, first, claimed):
+        invocation = audit["invocation_id"]
+        dispatch.buddy.create(self.vault / "review-units.py", b"candidate")
+        dispatch.buddy.create(self.vault / "review.patch", diff)
+        dispatch.rack.put(self.vault / "review-allow.json", dict(permit_ref="permit", invocation_id=invocation,
+                          candidate_ref=dispatch.buddy.digest(b"candidate"), diff_ref=dispatch.buddy.digest(diff)))
+
     def check(self, baseline=True):
         if (self.vault / "cancel").exists():
             raise dispatch.buddy.Rejected("revoked")
         return b"candidate", None, SimpleNamespace(st_mtime_ns=101, st_ctime_ns=102)
 
-    def turn(self, cwd, env, prompt, *, review):
+    def turn(self, cwd, env, prompt, *, review, launch):
         self.calls.append((env["HOME"], prompt))
         if review:
-            self.assertEqual(cwd, self.repo)
+            self.assertEqual(cwd, self.temp / "review-empty")
             self.assertTrue((self.temp / "wake.json").is_file())
             if self.fault == "review_crash":
                 raise dispatch.rack.Rejected("leader_exit")
@@ -158,7 +171,7 @@ class Completion(unittest.IsolatedAsyncioTestCase):
         return dict(thread="review-thread" if review else "first-thread", model="m",
                     usage=dict(input_tokens=6 if review else 4, output_tokens=1, cached_input_tokens=2)), []
 
-    async def edit(self, temp, env):
+    async def edit(self, temp, env, *, launch):
         self.assertEqual(env, self.binding["editor"])
         self.assertTrue((temp / "claimed.json").exists())
         self.started.set()
@@ -232,6 +245,43 @@ class Completion(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls), 1)
         self.assertFalse((self.temp / "wake.json").exists())
 
+    async def test_project_cancel_after_wake_prevents_review_launch(self):
+        project = Path(self.enterContext(TemporaryDirectory(dir=self.run.parent))).resolve()
+        vault = project / "vault"
+        vault.mkdir()
+        info = vault.stat()
+        self.grant.permit["project"] = dict(run=project.name, dev=info.st_dev, ino=info.st_ino)
+        publish = dispatch.rack.put
+        def cancel_at_wake(path, record):
+            publish(path, record)
+            if path.name == "wake.json":
+                (vault / "cancel").touch()
+        with patch.object(dispatch.rack, "put", side_effect=cancel_at_wake):
+            await self.rejected(None)
+
+    async def test_host_disappears_between_wake_and_review(self):
+        # End the dispatch turn normally, then lose the Rack parent.
+        with patch.object(os, "getppid", side_effect=lambda:
+                          1 if (self.temp / "wake.json").exists() else 999):
+            await self.rejected(None)
+
+    async def test_query_timeout_does_not_cancel_pending_work(self):
+        parent = asyncio.create_task(dispatch.cycle(self.run, self.temp, "private"))
+        await asyncio.wait_for(self.started.wait(), 2)
+        with self.assertRaises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(parent), 0)
+        self.release.set()
+        await asyncio.wait_for(parent, 2)
+        self.assertEqual([role for role, _ in self.calls], ["sender", "review"])
+
+    async def test_host_must_authorize_this_candidate_before_review(self):
+        # An old approval cannot authorize the current candidate.
+        dispatch.rack.put(self.vault / "review-allow.json", {"invocation_id": "other"})
+        self.release.set()
+        with self.assertRaises((dispatch.rack.Rejected, dispatch.buddy.Rejected)):
+            await dispatch.cycle(self.run, self.temp, "private")
+        self.assertEqual(self.calls, [])
+
     async def test_replaced_parent_claim(self):
         await self.rejected("wrong_parent")
 
@@ -243,9 +293,18 @@ class Completion(unittest.IsolatedAsyncioTestCase):
         await self.rejected(None)
         self.assertFalse(self.started.is_set())
 
-    async def test_duplicate_wake_never_starts_a_second_review(self):
-        (self.temp / "wake.json").touch()
-        await self.rejected(None)
+    async def test_orphan_evidence_stops_before_any_paid_call(self):
+        self.release.set()
+        for path in [self.temp / x for x in ("accepted.json", "claimed.json", "outcome.json",
+                                             "wake.json", "leader.json", "bridge.jsonl")] + [
+                                                 self.vault / "written.json"]:
+            with self.subTest(path=path.name):
+                path.touch()
+                with self.assertRaises((dispatch.rack.Rejected, FileExistsError)):
+                    await dispatch.cycle(self.run, self.temp, "private")
+                self.assertEqual(self.calls, [])
+                self.assertFalse(self.started.is_set())
+                path.unlink()
 
     async def test_consumed_attempt_never_restarts_the_dispatcher(self):
         (self.vault / "used").touch()
@@ -283,7 +342,8 @@ class Completion(unittest.IsolatedAsyncioTestCase):
         proc.wait = AsyncMock(side_effect=wait)
         # Exercise the real wait/finally path, with no child or model process.
         with patch.object(asyncio, "create_subprocess_exec", new=AsyncMock(return_value=proc)):
-            task = asyncio.create_task(self.original_edit(self.temp, self.binding["editor"]))
+            task = asyncio.create_task(self.original_edit(self.temp, self.binding["editor"],
+                                                          launch=dispatch.Launch(self.grant)))
             await asyncio.wait_for(waiting.wait(), 2)
             task.cancel()
             with self.assertRaises(asyncio.CancelledError):
@@ -297,6 +357,31 @@ class Completion(unittest.IsolatedAsyncioTestCase):
         (self.repo / "units.py").write_text("changed")
         await self.rejected("failure")
         self.assertEqual(dispatch.rack.load(self.temp / "usage.json")["thread"], "first-thread")
+
+    async def test_forged_public_marker_never_reaches_review(self):
+        with patch.object(dispatch, "public_check", return_value=b"SL324_PUBLIC_OK\nextra\n"):
+            await self.rejected(None)
+        self.assertEqual(dispatch.rack.load(self.temp / "usage.json")["thread"], "first-thread")
+
+    async def test_authorized_patch_replaced_during_check_prevents_review(self):
+        def replace_patch(*_):
+            (self.vault / "review.patch").unlink()
+            (self.vault / "review.patch").write_bytes(b"other")
+            return b"SL324_PUBLIC_OK\n"
+        with patch.object(dispatch, "public_check", side_effect=replace_patch):
+            await self.rejected(None)
+
+    async def test_authorized_bytes_replaced_during_check_prevent_review(self):
+        def replace_source(*_):
+            (self.vault / "review-units.py").unlink()
+            (self.vault / "review-units.py").write_bytes(b"other")
+            return b"SL324_PUBLIC_OK\n"
+        with patch.object(dispatch, "public_check", side_effect=replace_source):
+            await self.rejected(None)
+
+    async def test_oversized_diff_is_never_truncated_into_review(self):
+        self.grant.diff = lambda: b"+" * 16385
+        await self.rejected(None)
 
     async def test_wrong_call(self):
         await self.rejected("wrong_call")

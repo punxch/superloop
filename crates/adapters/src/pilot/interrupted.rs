@@ -194,6 +194,58 @@ fn writer(
     Ok(())
 }
 
+// The writer has exited, but the supervisor stopped during review. Preserve
+// that distinction rather than treating a sealed candidate as a partial write.
+fn handoff(src: &Path, live: bool, call: &Value, evidence: &Value) -> Result<()> {
+    let vault = src.join("vault");
+    let record = crate::trial::delivery::from_archive(&evidence["completion_delivery"])?;
+    let key = &record.binding;
+    let writer = json_file(&vault.join("written.json"))?;
+    let request = json_file(&vault.join("handoff.json"))?;
+    let revoked = vault.join("revoked");
+    if available(&revoked)? {
+        ensure!(read(&revoked)? == key.permit_ref.as_bytes());
+    } else {
+        ensure!(read(&vault.join("cancel"))?.is_empty(), "写入授权未关闭");
+    }
+    ensure!(
+        read(&vault.join("used"))? == key.permit_ref.as_bytes()
+            && hash(&read(&vault.join("contract.json"))?) == key.contract_ref
+            && hash(&read(&src.join("repo/check.py"))?) == evidence["contract"]["public_ref"]
+            && hash(&read(&src.join("repo/units.py"))?) == key.candidate_ref
+            && hash(&read(&vault.join("review-units.py"))?) == key.candidate_ref
+            && request["diff_ref"] == hash(&read(&vault.join("review.patch"))?)
+            && request["candidate_ref"] == key.candidate_ref
+            && request["permit_ref"] == key.permit_ref
+            && request["invocation_id"] == key.invocation
+            && writer["writer_verified"] == true
+            && writer["writer_closed"] == true
+            && writer["exit"] == 0
+            && writer["job_id"] == key.run
+            && writer["call_id"] == key.call
+            && writer["operation_id"] == key.operation
+            && writer["epoch"] == key.epoch
+            && writer["permit_ref"] == key.permit_ref
+            && writer["candidate_ref"] == key.candidate_ref,
+        "交接材料与委派不符"
+    );
+    if available(&vault.join("review-allow.json"))? {
+        let approval = json_file(&vault.join("review-allow.json"))?;
+        ensure!(
+            record.intent
+                && ["candidate_ref", "invocation_id", "permit_ref", "diff_ref"]
+                    .iter()
+                    .all(|field| approval[field] == request[field]),
+            "复核启动凭据冲突"
+        );
+    }
+    if live {
+        exited(&writer["pgid"])?;
+        exited(&call["pgid"])?;
+    }
+    Ok(())
+}
+
 fn failed(
     src: &Path,
     live: bool,
@@ -277,7 +329,11 @@ fn failed(
             && last["exit"] == 1,
         "中断与调用记录不一致"
     );
-    writer(src, live, run, evidence, last, author)?;
+    if !direct && available(&src.join("vault/written.json"))? {
+        handoff(src, live, last, evidence)?;
+    } else {
+        writer(src, live, run, evidence, last, author)?;
+    }
     let mut pending = vec![];
     for (i, c) in calls.iter().enumerate() {
         let id = format!("{run}-call-{}", i + 1);
@@ -470,7 +526,23 @@ pub(super) fn export(
         let _lock = (terminal && !offline)
             .then(|| lock_target(&src))
             .transpose()?;
-        let mut names = if terminal {
+        let after_write =
+            terminal && f.mode == Mode::B && available(&src.join("vault/written.json"))?;
+        let mut names = if after_write {
+            vec![
+                "evidence.json",
+                "repo/units.py",
+                "repo/check.py",
+                "vault/contract.json",
+                "vault/step.json",
+                "vault/permit.json",
+                "vault/used",
+                "vault/written.json",
+                "vault/review-units.py",
+                "vault/review.patch",
+                "vault/handoff.json",
+            ]
+        } else if terminal {
             ensure!(
                 !available(&src.join("vault/revoked"))?
                     && !available(&src.join("vault/written.json"))?,
@@ -498,10 +570,16 @@ pub(super) fn export(
                 &[]
             }
             Mode::A => &DIRECT[..],
+            Mode::B if after_write => &[],
             Mode::B if terminal => &BUDDY_FILES[..2],
             Mode::B => &BUDDY_FILES[..],
         });
         for name in [
+            "vault/buddy-started.json",
+            "vault/buddy-ended.json",
+            "vault/cancel",
+            "vault/revoked",
+            "vault/review-allow.json",
             "vault/buddy-meter.json",
             "vault/usage.json",
             "vault/activity.jsonl",
@@ -531,6 +609,15 @@ pub(super) fn export(
                     == json!({"attempt":f.attempt,"challenge":f.spec.challenge,"delay":f.spec.delay,"limit":limit,"text":text})
         );
         project::verify_journal(&stopped_db(&copy.join(ledger))?, &evidence)?;
+        if f.mode == Mode::B {
+            deliveries::record(
+                index,
+                run,
+                (run != &f.run).then_some(f.run.as_str()),
+                &evidence,
+                &read(&copy.join("vault/permit.json"))?,
+            )?;
+        }
         if terminal {
             failed(&copy, !offline, run, &evidence, &mut ids, index)?;
             index["interrupted"][&f.run] = json!({"run":run,"writer_closed":true});

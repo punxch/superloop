@@ -6,6 +6,12 @@ use std::process::{Command as Process, Stdio};
 use std::time::{Duration, Instant};
 
 mod failure;
+pub(super) use failure::delegation_closed;
+mod handoff;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use handoff::offline;
+mod review;
+pub(super) use review::host_review;
 pub(super) mod reconcile;
 #[cfg(all(test, target_os = "macos"))]
 mod tests;
@@ -64,6 +70,8 @@ pub(super) fn run(
     request: &Value,
     seconds: u64,
     progress: Option<&activity::Recorder>,
+    project_run: Option<&str>,
+    mut controller: Option<&mut handoff::Controller<'_>>,
 ) -> Result<(u32, i32, Vec<u8>, Vec<u8>)> {
     let out = tempfile::tempfile_in(path)?;
     let err = tempfile::tempfile_in(path)?;
@@ -73,13 +81,38 @@ pub(super) fn run(
         .env("HOME", "/var/empty")
         .env("LANG", "en_US.UTF-8");
     if script.ends_with("codex_actor.py")
-        || (script.ends_with(B_DISPATCH) && action == "delegate")
+        || (script.ends_with(B_DISPATCH) && matches!(action, "delegate" | "rereview"))
         || script.ends_with(B_SCOPE)
         || (script.ends_with(A_DIRECT)
             && matches!(action, "scope" | "author" | "review" | "rereview"))
     {
         p.env("HOME", std::env::var_os("HOME").context("缺少登录目录")?);
     }
+    let scoped = script.ends_with(B_DISPATCH);
+    let supervised = scoped || script.ends_with(B_SCOPE);
+    let cancelled = || -> Result<bool> {
+        if !supervised {
+            return Ok(false);
+        }
+        let runs = path.parent().context("缺少运行目录")?;
+        let parent = project_run.unwrap_or(
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .context("运行编号")?,
+        );
+        ensure!(project_run.is_none() || superloop_contracts::desk::identifier(parent));
+        Ok(runs.join(format!(".cancel-{parent}")).try_exists()?
+            || runs.join(parent).join("vault/cancel").try_exists()?
+            || path.join("vault/cancel").try_exists()?)
+    };
+    let gate = if supervised {
+        let gate = File::open(path.parent().context("缺少运行目录")?)?;
+        gate.lock()?;
+        ensure!(!cancelled()?, "启动前已取消");
+        Some(gate)
+    } else {
+        None
+    };
     let mut child = p
         .args(["-IB"])
         .arg(script)
@@ -91,7 +124,11 @@ pub(super) fn run(
         .stderr(err.try_clone()?)
         .process_group(0)
         .spawn()?;
+    drop(gate);
     let pid = child.id();
+    if let Some(control) = controller.as_deref_mut() {
+        control.started(pid);
+    }
     let pgid = Pid::from_raw(pid as i32).context("无效进程")?;
     let sent = child
         .stdin
@@ -100,18 +137,40 @@ pub(super) fn run(
         .write_all(&serde_json::to_vec(request)?);
     let start = Instant::now();
     let mut sample_after = Duration::ZERO;
+    let mut stopped = None;
     let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
+        if let Some(control) = controller.as_deref_mut() {
+            control.poll();
         }
-        if start.elapsed() > Duration::from_secs(seconds) {
+        if stopped.is_none() {
+            let timeout = start.elapsed() >= Duration::from_secs(seconds);
+            if timeout || cancelled().unwrap_or(true) {
+                stopped = Some((Instant::now(), timeout));
+                if scoped {
+                    // Independent role groups observe the fence and drain their meters.
+                    let name = if timeout {
+                        "execution-timeout"
+                    } else {
+                        "cancel"
+                    };
+                    let _ = File::create_new(path.join("vault").join(name));
+                }
+            }
+        }
+        if let Some((at, _)) = stopped
+            && (!scoped || at.elapsed() >= Duration::from_secs(3))
+        {
+            // Keep the direct child unreaped through both signals. A PID from
+            // an earlier invocation is never sufficient authority to kill.
             let _ = kill_process_group(pgid, Signal::TERM);
-            std::thread::sleep(Duration::from_secs(1));
-            if child.try_wait()?.is_none() {
+            std::thread::sleep(Duration::from_millis(250));
+            if test_kill_process_group(pgid).is_ok() {
                 let _ = kill_process_group(pgid, Signal::KILL);
             }
-            child.wait()?;
-            anyhow::bail!("{action} 超时，隔离运行目录并保留未结算项")
+            break child.wait()?;
+        }
+        if let Some(status) = child.try_wait()? {
+            break status;
         }
         if let Some(recorder) = progress
             && start.elapsed() >= sample_after
@@ -123,8 +182,22 @@ pub(super) fn run(
     };
     for _ in 0..60 {
         if test_kill_process_group(pgid) == Err(rustix::io::Errno::SRCH) {
+            if let Some(recorder) = progress {
+                recorder.sample(path);
+            }
+            if scoped {
+                delegation_closed(path)?;
+            }
             sent?;
-            return Ok((pid, status.code().unwrap_or(-1), read(out)?, read(err)?));
+            let code = match stopped {
+                Some((_, true)) if !supervised => {
+                    anyhow::bail!("{action} 超时，隔离运行目录并保留未结算项")
+                }
+                Some((_, true)) => 124,
+                Some((_, false)) if status.success() => 75,
+                _ => status.code().unwrap_or(-1),
+            };
+            return Ok((pid, code, read(out)?, read(err)?));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -156,6 +229,12 @@ pub(super) fn review_thread(body: &Value) -> Result<&str> {
         "委派越序"
     );
     let wake = body["wake_ns"].as_u64().context("缺少唤醒证据")?;
+    if second.get("material").is_some() {
+        host_review(second, &body["evidence"])?;
+        review::check_turns(body)?;
+    } else {
+        review::legacy(body)?;
+    }
     ensure!(
         body["writer"]["ended_ns"]
             .as_u64()
@@ -211,6 +290,9 @@ impl Lab {
             }
             (true, "buddy") => self.root.join(B_EDITOR),
             (true, "delegate") => self.root.join(B_DISPATCH),
+            (true, "codex_actor") if action == "rereview" && self.state.mode == Some(Mode::B) => {
+                self.root.join(B_DISPATCH)
+            }
             (true, "codex_actor") if action == "scope" && self.state.mode == Some(Mode::B) => {
                 self.root.join(B_SCOPE)
             }
@@ -282,7 +364,17 @@ impl Lab {
         if let Some(a) = &activity {
             a.begin(action);
         }
-        let (pid, code, stdout, stderr) = run(
+        let mut controller = if delegate && self.step.is_some() {
+            Some(handoff::Controller::new(
+                &self.db,
+                dir,
+                permit.clone().context("委派缺少有效许可")?,
+                activity.as_ref(),
+            )?)
+        } else {
+            None
+        };
+        let execution = run(
             dir,
             &implementation,
             action,
@@ -297,7 +389,15 @@ impl Lab {
                 30
             },
             activity.as_ref().filter(|_| delegate),
-        )?;
+            self.step.as_ref().and_then(step::Step::project_run),
+            controller.as_mut(),
+        );
+        if execution.is_err()
+            && let Some(control) = &controller
+        {
+            control.failed(None)?;
+        }
+        let (pid, code, stdout, stderr) = execution?;
         let ended = now();
         let interrupted = action == "interrupt" || (verifying && code == 75 && cancel.is_file());
         let expected = if interrupted { 75 } else { 0 };
@@ -309,45 +409,54 @@ impl Lab {
             )
             .unwrap_or_default()
         });
-        let mut body = if code == 0 || (script == "codex_actor" && !stdout.is_empty()) {
-            serde_json::from_slice::<Value>(&stdout).context("适配器输出非法")?
-        } else {
-            json!({})
-        };
-        let actual = if reserve == 0 {
-            Some(0)
-        } else if code == 0 {
-            let u = &body["usage"];
-            let sum = u["input_tokens"]
-                .as_u64()
-                .context("缺少输入计量")?
-                .checked_add(u["output_tokens"].as_u64().context("缺少输出计量")?)
-                .context("用量溢出")?;
-            ensure!(sum > 0);
-            if action == "delegate" {
-                if self.step.is_some() {
-                    ensure!(
-                        self.threads.insert(review_thread(&body)?.into()),
-                        "复核会话重用"
-                    );
-                }
-                let worker = &body["writer"]["usage"];
-                let worker_count = worker["input_tokens"]
-                    .as_u64()
-                    .context("作者输入计量")?
-                    .checked_add(worker["output_tokens"].as_u64().context("作者输出计量")?)
-                    .context("作者计量溢出")?;
-                ensure!(worker_count > 0);
-                Some(sum.checked_add(worker_count).context("用量溢出")?)
+        let metered = (|| -> Result<(Value, Option<u64>)> {
+            let mut body = if code == 0 || (script == "codex_actor" && !stdout.is_empty()) {
+                serde_json::from_slice::<Value>(&stdout).context("适配器输出非法")?
             } else {
-                Some(sum)
-            }
-        } else if let Some(failure) = &failure {
-            body = json!(failure);
-            failure.actual()
-        } else {
-            None
-        };
+                json!({})
+            };
+            let actual = if reserve == 0 {
+                Some(0)
+            } else if code == 0 {
+                let u = &body["usage"];
+                let sum = u["input_tokens"]
+                    .as_u64()
+                    .context("缺少输入计量")?
+                    .checked_add(u["output_tokens"].as_u64().context("缺少输出计量")?)
+                    .context("用量溢出")?;
+                ensure!(sum > 0);
+                if action == "delegate" {
+                    if self.step.is_some() {
+                        ensure!(
+                            self.threads.insert(review_thread(&body)?.into()),
+                            "复核会话重用"
+                        );
+                    }
+                    let worker = &body["writer"]["usage"];
+                    let worker_count = worker["input_tokens"]
+                        .as_u64()
+                        .context("作者输入计量")?
+                        .checked_add(worker["output_tokens"].as_u64().context("作者输出计量")?)
+                        .context("作者计量溢出")?;
+                    ensure!(worker_count > 0);
+                    Some(sum.checked_add(worker_count).context("用量溢出")?)
+                } else {
+                    Some(sum)
+                }
+            } else if let Some(failure) = &failure {
+                body = json!(failure);
+                failure.actual()
+            } else {
+                None
+            };
+            Ok((body, actual))
+        })();
+        if metered.is_err()
+            && let Some(control) = &controller
+        {
+            control.failed(None)?;
+        }
+        let (mut body, actual) = metered?;
         self.db.execute(
             "UPDATE calls SET actual=?1,exit=?2,end=?3 WHERE call=?4 AND exit IS NULL",
             params![
@@ -375,6 +484,12 @@ impl Lab {
         self.observe(observation)?;
         self.calls += 1;
         if failure.is_some() {
+            if let (Some(recorder), Some(tokens)) = (activity.as_ref(), actual) {
+                recorder.failed_usage(tokens);
+            }
+            if let Some(control) = &controller {
+                control.failed(body["stage"].as_str())?;
+            }
             anyhow::bail!("delegate 退出 {code} 阶段 {}", body["stage"]);
         }
         ensure!(
@@ -403,12 +518,14 @@ impl Lab {
             );
             body["host_call"] = json!(call);
         }
-        if let Some(activity) = activity
+        let confirmation = controller.as_mut().map(|control| control.confirm(&body));
+        if let Some(activity) = &activity
             && reserve > 0
             && let Some(tokens) = actual
         {
             activity.settled(action, &body, tokens, start, ended);
         }
+        confirmation.transpose()?;
         Ok((!interrupted).then_some(body))
     }
 }

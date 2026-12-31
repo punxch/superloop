@@ -21,11 +21,12 @@ class Author(unittest.TestCase):
             args = self.args[:-3] + extra + self.args[-3:]
             author.buddy.validate_args(args)
             proof = {}
+            launch = object()
             with patch.object(author, "supervise") as run:
-                author.write("grant", "environment", args, proof)
+                author.write("grant", "environment", args, proof, launch=launch)
                 run.assert_called_once_with("grant", "environment",
                                             [*args[:-1], "--system-prompt", author.INSTRUCTIONS, args[-1]],
-                                            proof)
+                                            proof, launch=launch)
             self.assertEqual(proof, {"system_prompt_sha256":
                                       hashlib.sha256(author.INSTRUCTIONS.encode()).hexdigest()})
 

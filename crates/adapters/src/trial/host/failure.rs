@@ -78,6 +78,51 @@ fn absent(vault: &Path, names: &[&str]) -> bool {
     })
 }
 
+pub(in crate::trial) fn delegation_closed(path: &Path) -> Result<()> {
+    let vault = path.join("vault");
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let permit = File::from(open(vault.join("permit.json"), flags, FileMode::empty())?);
+    permit.try_lock().context("写入许可仍被占用")?;
+    let target = File::from(open(path.join("repo/units.py"), flags, FileMode::empty())?);
+    target.try_lock().context("写锁未释放")?;
+    let info = target.metadata()?;
+    let raw = read(permit.try_clone()?)?;
+    let issued: Value = serde_json::from_slice(&raw)?;
+    ensure!(
+        info.is_file()
+            && info.nlink() == 1
+            && issued["dev"] == info.dev()
+            && issued["ino"] == info.ino()
+    );
+    let reference = digest(&raw);
+    for role in ["sender", "editor", "worker", "review", "rereview"] {
+        let intent = format!("{role}-intent.json");
+        let closed = format!("{role}-closed.json");
+        if absent(&vault, &[&intent, &closed]) {
+            continue;
+        }
+        let start = record(&vault.join(intent))?;
+        let end = record(&vault.join(closed))?;
+        for record in [&start, &end] {
+            ensure!(
+                record["role"] == role && record["permit_ref"] == reference,
+                "进程归属错误"
+            );
+        }
+        let pgid = end["pgid"]
+            .as_i64()
+            .and_then(|id| i32::try_from(id).ok())
+            .filter(|id| *id > 1)
+            .and_then(Pid::from_raw)
+            .context("缺少进程组")?;
+        ensure!(
+            test_kill_process_group(pgid) == Err(rustix::io::Errno::SRCH),
+            "角色进程组未退出"
+        );
+    }
+    Ok(())
+}
+
 const WORKER: &[&str] = &[
     "used",
     "buddy-started.json",
@@ -143,7 +188,12 @@ pub(super) fn inspect(lab: &Lab, permit: Option<String>, rack_failed: bool) -> R
     if let Ok(usage) = leader_usage(lab, &vault) {
         let tokens = usage.input_tokens + usage.output_tokens;
         result.leader_tokens = Some(tokens);
-        if rack_failed {
+        // usage.json is the sender's single receipt. Once a second turn
+        // might have started, this evidence cannot settle the whole call.
+        if rack_failed
+            && tokens <= 200_000
+            && absent(&vault, &["review-intent.json", "review-closed.json"])
+        {
             result.stage = stage(lab, &vault, &permit).unwrap_or_default();
             let no_change = matches!(result.stage, Stage::WorkerNoChange);
             if (no_change && usage.input_tokens > 0)
@@ -241,6 +291,7 @@ fn terminal_usage(vault: &Path, reference: &str, no_change: bool) -> Result<u64>
     ensure!(
         meter["terminal_source"] == "interrupted_result"
             && meter["model"] == end["model"]
+            && meter["counts"].get("duplicate").is_none_or(|n| n == 0)
             && matches!(
                 end["model_source"].as_str(),
                 Some("assistant" | "result" | "init")
@@ -265,7 +316,13 @@ fn terminal_usage(vault: &Path, reference: &str, no_change: bool) -> Result<u64>
     let output = meter["usage"]["output_tokens"]
         .as_u64()
         .context("缺少作者输出计量")?;
-    ensure!(input > 0 && output > 0);
+    let cache = |name: &str| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
+    ensure!(
+        input > 0
+            && output > 0
+            && cache("cached_input_tokens") <= input
+            && cache("cache_creation_input_tokens") + cache("cache_read_input_tokens") <= input
+    );
     Ok(input + output)
 }
 
@@ -517,6 +574,9 @@ fn stage(lab: &Lab, vault: &Path, permit: &str) -> Result<Stage> {
             return Ok(Stage::WorkerInterrupted);
         }
         Some("interrupted") => return Ok(Stage::WorkerInterrupted),
+        Some("execution_timeout" | "expired" | "owner_gone" | "bridge_gone") => {
+            return Ok(Stage::WorkerInterrupted);
+        }
         Some("worker_timeout") => {}
         _ => return Ok(Stage::Unknown),
     }

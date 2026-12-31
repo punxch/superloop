@@ -46,6 +46,26 @@ impl Feed {
         if self.read_generation() != Some(generation) {
             return false;
         }
+        // Role changes and claims can occur between two queue commits.
+        if let Some(previous) = &self.latest
+            && previous.window == snapshot.window
+            && previous.task == snapshot.task
+            && let (Some(old), Some(new)) = (&previous.activity, &snapshot.activity)
+            && old.run == new.run
+            && old.revision.is_some()
+            && (new.revision < old.revision
+                || new.revision == old.revision && old != new
+                || new.events.last().map(|e| e.part) < old.events.last().map(|e| e.part)
+                || old.delivery.is_some_and(|prior| {
+                    new.events.last().is_some_and(|e| e.part == prior.part)
+                        && new.delivery.is_none_or(|next| {
+                            next.version < prior.version
+                                || next.version == prior.version && prior != next
+                        })
+                }))
+        {
+            return false;
+        }
         // A stale card from this window cannot undo a cancellation or a finish.
         if let Some(id) = &snapshot.window {
             if self
@@ -88,6 +108,29 @@ mod tests {
         }
         feed.publish(generation, card("second", 1, Status::Waiting));
         assert_eq!(feed.snapshot().status, Status::Waiting);
+    }
+
+    #[test]
+    fn older_activity_cannot_overwrite_a_new_delivery_at_the_same_queue_position() {
+        let mut feed = Feed::new(false, |_| {});
+        let generation = feed.read_generation().unwrap();
+        let card = |revision| Snapshot {
+            window: Some("flight".into()),
+            task: Some(("J001".into(), crate::monitor::Mode::B)),
+            seq: 3,
+            status: Status::Busy,
+            activity: Some(
+                serde_json::from_value(serde_json::json!({
+                    "run":"flight-J001-S1-T1","started_ms":1,"parts":0,"events":[],
+                    "revision":revision,"held_tokens":0
+                }))
+                .unwrap(),
+            ),
+            ..Default::default()
+        };
+        assert!(feed.publish(generation, card(7)));
+        assert!(!feed.publish(generation, card(6)));
+        assert_eq!(feed.snapshot(), card(7));
     }
 
     #[test]

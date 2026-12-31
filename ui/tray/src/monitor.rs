@@ -7,7 +7,9 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
-use superloop_contracts::monitor::{Activity, Event, MAX_MS, SCHEMA, Stage};
+use superloop_contracts::monitor::{
+    Activity, Delivery, DeliveryReason, DeliveryState, Event, MAX_MS, SCHEMA, Stage,
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -60,6 +62,7 @@ pub struct Snapshot {
     pub window: Option<String>,
     pub seq: u64,
     pub activity: Option<Activity>,
+    pub delivery: Option<Delivery>,
     pub elapsed_ms: Option<u64>,
     pub settled_tokens: Option<u64>,
     pub task: Option<(String, Mode)>,
@@ -213,6 +216,53 @@ pub fn title(stage: Stage) -> &'static str {
 }
 
 impl Snapshot {
+    pub fn completed_stage(&self, node: usize) -> bool {
+        if self.status == Status::Done {
+            return true;
+        }
+        if self.node.is_none_or(|at| node >= at) {
+            return false;
+        }
+        if self.task.as_ref().is_some_and(|(_, mode)| *mode == Mode::B) {
+            match node {
+                2 => {
+                    return self.delivery.is_some_and(|d| {
+                        !matches!(d.state, DeliveryState::Uncertain | DeliveryState::Disposed)
+                    });
+                }
+                3 => return self.delivery.is_some_and(|d| d.review == Some(true)),
+                _ => {}
+            }
+        }
+        self.status == Status::Busy
+    }
+
+    pub fn delivery_label(&self) -> &'static str {
+        use DeliveryState::*;
+        match self.delivery {
+            Some(d) => match d.state {
+                Pending => "待投递 · 等待主控领取",
+                Claimed => "已领取 · 等待送达凭据",
+                Delivered => "已送达 · 等待主控答复",
+                Acknowledged if d.review == Some(true) => "已确认 · 复核通过",
+                Acknowledged => "已确认 · 复核未通过",
+                Disposed => match d.reason {
+                    Some(DeliveryReason::Cancelled) => "已作废 · 取消",
+                    Some(DeliveryReason::AuthorFailed) => "已作废 · 作者失败",
+                    Some(DeliveryReason::NoChange) => "已作废 · 没有改动",
+                    _ => "已作废 · 授权失效",
+                },
+                Uncertain => "结果未知 · 等待核对",
+            },
+            None if self.activity.as_ref().is_some_and(|a| a.revision.is_some())
+                && self.node.is_some_and(|n| n <= 2) =>
+            {
+                "等待作者退出与候选核验"
+            }
+            None => "投递状态未知",
+        }
+    }
+
     // Per-card details are scoped to the current component. The summary covers
     // the attempt as a whole, including any finished components.
     pub fn stage_events(&self, node: usize) -> impl Iterator<Item = &Event> {
@@ -282,7 +332,7 @@ impl Snapshot {
         {
             return None;
         }
-        if card.schema.is_some_and(|n| n != SCHEMA)
+        if card.schema.is_some_and(|n| !matches!(n, 2 | SCHEMA))
             || card.pending > 32
             || card.completed > 32
             || card.window != w
@@ -333,7 +383,14 @@ impl Snapshot {
             if let Some(activity) = &job.activity {
                 let delegated = job.mode == Mode::B;
                 let expected = format!("{w}-{}-S1-T1", job.id);
-                if !activity.valid(&expected, delegated, view.running) {
+                if (card.schema == Some(SCHEMA)) != activity.revision.is_some()
+                    || !activity.valid(&expected, delegated, view.running)
+                    || card.schema == Some(SCHEMA)
+                        && job.receipt
+                        && (activity.held_tokens != Some(0)
+                            || activity.failed_tokens.is_some()
+                            || delegated && activity.delivery.and_then(|d| d.review) != Some(true))
+                {
                     return None;
                 }
                 let elapsed = match activity.duration_ms {
@@ -354,6 +411,7 @@ impl Snapshot {
                     return None;
                 }
                 view.elapsed_ms = Some(elapsed);
+                view.delivery = activity.delivery;
                 if let Some(e) = activity.events.last() {
                     view.node = Some(e.stage.node(delegated));
                     view.hint = Some(title(e.stage));
@@ -482,6 +540,64 @@ mod tests {
         assert_eq!(done.status, Status::Done);
         assert_eq!(done.settled_tokens, Some(3282));
         assert_eq!(done.elapsed_ms, Some(18500));
+    }
+
+    #[test]
+    fn v3_binds_the_review_to_the_current_part_without_granting_a_receipt() {
+        let (_tmp, path, mut card) = fixture();
+        card["schema"] = json!(3);
+        let activity = &mut card["task"]["activity"];
+        activity["revision"] = json!(12);
+        activity["held_tokens"] = json!(0);
+        activity["delivery"] = json!({"part":0,"version":4,"state":"acknowledged","review":false});
+        let rejected = load(&path, &card);
+        assert_eq!(rejected.status, Status::Busy);
+        assert_eq!(rejected.node, Some(3));
+        for (field, value) in [
+            ("delivery/part", json!(1)),
+            ("delivery/version", json!(1)),
+            ("delivery/review", Value::Null),
+            ("delivery/state", json!("claimed")),
+            ("held_tokens", json!(200001)),
+            ("revision", json!(0)),
+        ] {
+            let mut bad = card.clone();
+            *bad.pointer_mut(&format!("/task/activity/{field}")).unwrap() = value;
+            assert_eq!(load(&path, &bad).status, Status::Unknown, "{field}");
+        }
+        card["task"]["phase"] = json!("Succeeded");
+        card["task"]["receipt"] = json!(true);
+        card["task"]["run"] = Value::Null;
+        card["task"]["activity"]["duration_ms"] = json!(16000);
+        assert_eq!(load(&path, &card).status, Status::Unknown);
+    }
+
+    #[test]
+    fn sampled_review_does_not_confirm_handoff_or_mark_a_stage_complete() {
+        let (_tmp, path, mut card) = fixture();
+        card["schema"] = json!(3);
+        let trace = &mut card["task"]["activity"];
+        trace["revision"] = json!(7);
+        trace["held_tokens"] = json!(200000);
+        trace["events"].as_array_mut().unwrap().truncate(2);
+        for (index, stage) in ["dispatch", "edit", "handoff", "review"]
+            .into_iter()
+            .enumerate()
+        {
+            trace["events"].as_array_mut().unwrap().push(json!({
+                "stage":stage,"part":0,"at_ms":2000+index
+            }));
+        }
+        let view = load(&path, &card);
+        assert_eq!(view.node, Some(3));
+        assert_eq!(view.delivery_label(), "投递状态未知");
+        assert!(!view.completed_stage(2));
+        assert!(!view.completed_stage(3));
+        card["task"]["activity"]["delivery"] = json!({"part":0,"version":3,"state":"claimed"});
+        let view = load(&path, &card);
+        assert_eq!(view.delivery_label(), "已领取 · 等待送达凭据");
+        assert!(view.completed_stage(2));
+        assert!(!view.completed_stage(3));
     }
 
     #[test]

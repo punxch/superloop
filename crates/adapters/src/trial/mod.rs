@@ -1,5 +1,8 @@
 pub(crate) mod activity;
+pub(crate) mod delivery;
 mod host;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use host::offline;
 pub(crate) mod restart;
 mod step;
 use anyhow::{Context, Result, ensure};
@@ -179,12 +182,15 @@ impl Lab {
             let values = stmt.query_map([], |row| row.get::<_, String>(0))?;
             values.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
         };
-        let evidence = json!({"schema":1,"job":self.job,"contract":self.contract,"state":self.state,
+        let mut evidence = json!({"schema":1,"job":self.job,"contract":self.contract,"state":self.state,
         "observations":rows("SELECT data FROM observations ORDER BY rowid")?,
         "events":rows("SELECT data FROM events ORDER BY revision")?,
         "proofs":rows("SELECT json_object('candidate',candidate,'contract',contract,'verification',verification) FROM proof")?,
         "trial_receipts":rows("SELECT json_quote(job) FROM trial_receipt")?,
         "unsettled":rows("SELECT json_quote(call) FROM calls WHERE actual IS NULL OR exit IS NULL")?});
+        if let Some(history) = delivery::archive(&self.db)? {
+            evidence["completion_delivery"] = history;
+        }
         create(&self.path.join("evidence.json"), &evidence)
     }
     fn quarantine(&self) -> Result<()> {
@@ -194,6 +200,22 @@ impl Lab {
                 Ok(file) => file.sync_all()?,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
                 Err(e) => return Err(e.into()),
+            }
+        }
+        if let Some(record) = delivery::inspect(&self.db)?
+            && matches!(
+                record.snapshot.state,
+                delivery::State::Pending | delivery::State::Claimed | delivery::State::Delivered
+            )
+        {
+            delivery::stop(
+                &self.db,
+                &record.binding,
+                record.owner,
+                delivery::Reason::Uncertain,
+            )?;
+            if let Some(activity) = self.step.as_ref().and_then(|s| s.activity.as_ref()) {
+                activity.delivery(delivery::snapshot(&self.db)?.context("缺少投递")?);
             }
         }
         self.observe(
