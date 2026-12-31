@@ -537,13 +537,17 @@ fn sealed_pilot_reverification_is_bound_to_the_original_observation() -> Result<
         candidate: lab.state.candidate.clone().unwrap(),
         generation: lab.state.verification,
     };
+    let generation = lab.state.verification;
+    // 模拟监督器退出：释放测试夹具持有的归属锁，由恢复的新监督器接管。
+    drop(lab);
     let (tx, rx) = mpsc::channel();
     let result = resume_at(recovery, root.into(), root, spec, tx, None)?;
     assert_eq!(result["tokens"], 31);
     assert_eq!(result["status"], "pass");
-    assert_eq!(rx.recv()?["generation"], lab.state.verification + 1);
+    assert_eq!(rx.recv()?["generation"], generation + 1);
+    let db = Connection::open(path.join("vault/supervisor.sqlite3"))?;
     assert_eq!(
-        lab.db.query_row(
+        db.query_row(
             "SELECT count(*) FROM calls WHERE role='rereview'",
             [],
             |r| r.get::<_, i64>(0)
@@ -552,9 +556,8 @@ fn sealed_pilot_reverification_is_bound_to_the_original_observation() -> Result<
     );
     assert!(path.join("vault/report.isolated").is_file());
     assert_eq!(
-        lab.db
-            .query_row("SELECT count(*) FROM trial_receipt", [], |r| r
-                .get::<_, i64>(0))?,
+        db.query_row("SELECT count(*) FROM trial_receipt", [], |r| r
+            .get::<_, i64>(0))?,
         1
     );
     Ok(())
