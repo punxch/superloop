@@ -170,6 +170,7 @@ struct Inbox {
     seen: HashSet<String>,
     pending: HashMap<String, (Instant, Vec<u8>)>,
     pilot: Option<pilot::Pilot>,
+    recovery: Option<crate::trial::restart::Recovery>,
 }
 impl Inbox {
     fn ready(&self, book: &Book) -> Ready {
@@ -403,6 +404,10 @@ fn drive(store: &mut Store, dir: &Path, mut inbox: Inbox) -> Result<()> {
         Some(_) => pilot::publish(s, dir, open, trace),
         None => publish(s, dir, open),
     };
+    let mut reverify = matches!(
+        inbox.recovery,
+        Some(crate::trial::restart::Recovery::Verifying { .. })
+    );
     let mut worker: Option<Worker> = None;
     let mut pending: Option<Result<Value, mpsc::RecvTimeoutError>> = None;
     let start = Instant::now();
@@ -481,7 +486,11 @@ fn drive(store: &mut Store, dir: &Path, mut inbox: Inbox) -> Result<()> {
             } else {
                 None
             };
-            next.progress(field(&event, "run")?, phase, refs)?;
+            if std::mem::take(&mut reverify) {
+                pilot::register_reverification(&mut next, &event)?;
+            } else {
+                next.progress(field(&event, "run")?, phase, refs)?;
+            }
             if pilot.is_some() && phase == Phase::Verifying {
                 let f = next.active.as_ref().context("缺少执行步骤")?;
                 let job = next.jobs.get_mut(&f.job).context("任务不存在")?;
@@ -576,9 +585,11 @@ fn drive(store: &mut Store, dir: &Path, mut inbox: Inbox) -> Result<()> {
                     let spec = json!({"job":f.job,"step":f.step,"attempt":f.attempt,"mode":f.mode,"run":f.run,"limit":f.spec.limit,"delay":f.spec.delay,"challenge":f.spec.challenge,"text":store.book.jobs[&f.job].order.text});
                     eprintln!("start {}", f.run);
                     let observer = activity.clone();
+                    let recovery = inbox.recovery.take();
+                    ensure!(resuming == recovery.is_some(), "恢复资格与执行位不符");
                     worker = Some(Worker::start(move |tx| {
-                        if resuming {
-                            return crate::trial::restart::resume(spec, tx, observer);
+                        if let Some(recovery) = recovery {
+                            return crate::trial::restart::resume(recovery, spec, tx, observer);
                         }
                         if pilot.is_some()
                             && let Some(alias) = spec["text"]

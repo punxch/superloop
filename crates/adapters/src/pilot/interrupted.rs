@@ -247,6 +247,83 @@ fn handoff(src: &Path, live: bool, call: &Value, evidence: &Value) -> Result<()>
     Ok(())
 }
 
+// A recovered review runs in its own process after the grant has been sealed.
+// Only the interrupted original delegate may have a nonzero intermediate exit.
+fn rejected_review<'a>(
+    src: &Path,
+    live: bool,
+    calls: &[&'a Value],
+    evidence: &Value,
+) -> Result<&'a Value> {
+    let [.., delegate, seal, review] = calls else {
+        anyhow::bail!("缺少委派、封存或复核调用")
+    };
+    let record = crate::trial::delivery::from_archive(&evidence["completion_delivery"])?;
+    let key = &record.binding;
+    if let Some(op) = &record.rereview {
+        ensure!(
+            record.snapshot.review.is_none()
+                && record.rereview_passed == Some(false)
+                && review["operation_id"] == *op
+                && delegate["exit"] == 0
+                && delegate["result"].get("interrupted").is_none()
+                && deliveries::matches_material(
+                    key,
+                    &delegate["result"]["review"]["material"],
+                    delegate
+                )
+                && delegate["result"]["review"]["accepted"] == true,
+            "补审拒绝与原委派终态冲突"
+        );
+    } else {
+        ensure!(
+            record.owner > key.epoch
+                && record.snapshot.review == Some(false)
+                && delegate["exit"] == 75
+                && delegate["result"]["interrupted"] == true
+                && delegate["result"].get("review").is_none(),
+            "未核实原委派中断和重领后的拒绝答复"
+        );
+    }
+    ensure!(
+        seal["adapter"] == "grant"
+            && seal["action"] == "seal"
+            && seal["reserved"] == 0
+            && seal["actual"] == 0
+            && seal["result"]["revoked"] == true
+            && seal["result"]["lock_released"] == true
+            && seal["result"]["candidate_ref"] == key.candidate_ref
+            && seal["result"]["contract_ref"] == key.contract_ref
+            && seal["result"]["permit_ref"] == key.permit_ref
+            && read(&src.join("vault/revoked"))? == key.permit_ref.as_bytes()
+            && available(&src.join("vault/review-allow.json"))?
+            && delegate["result"]["writer"] == json_file(&src.join("vault/written.json"))?,
+        "复核缺少原候选封存证据"
+    );
+    ensure!(
+        review["adapter"] == "codex_actor"
+            && review["reserved"] == 80000
+            && review["exit"] == 0
+            && review["result"]["accepted"] == false
+            && review["actual"] == usage(review)?,
+        "独立复核拒绝记录不符"
+    );
+    if live {
+        exited(&seal["pgid"])?;
+        exited(&review["pgid"])?;
+    }
+    Ok(delegate)
+}
+
+fn usage(call: &Value) -> Result<u64> {
+    let usage = &call["result"]["usage"];
+    usage["input_tokens"]
+        .as_u64()
+        .context("缺少输入计量")?
+        .checked_add(usage["output_tokens"].as_u64().context("缺少输出计量")?)
+        .context("计量溢出")
+}
+
 fn failed(
     src: &Path,
     live: bool,
@@ -265,6 +342,12 @@ fn failed(
         .collect();
     let last = calls.last().context("缺少写入操作")?;
     let direct = evidence["state"]["mode"] == "A";
+    let recovered = !direct && last["action"] == "rereview";
+    let writer_call = if recovered {
+        rejected_review(src, live, &calls, evidence)?
+    } else {
+        *last
+    };
     let scopes: Vec<_> = calls
         .iter()
         .copied()
@@ -294,12 +377,7 @@ fn failed(
             "A 定界、作者或本地写入次数不符"
         );
         for c in &scopes {
-            let usage = &c["result"]["usage"];
-            let total = usage["input_tokens"]
-                .as_u64()
-                .context("缺少输入计量")?
-                .checked_add(usage["output_tokens"].as_u64().context("缺少输出计量")?)
-                .context("计量溢出")?;
+            let total = usage(c)?;
             ensure!(
                 c["adapter"] == "codex_actor"
                     && c["result"]["role"] == c["action"]
@@ -312,15 +390,17 @@ fn failed(
         Some(scopes[1])
     } else {
         ensure!(
-            last["adapter"] == "delegate"
-                && last["action"] == "delegate"
-                && last["reserved"] == 200000
+            writer_call["adapter"] == "delegate"
+                && writer_call["action"] == "delegate"
+                && writer_call["reserved"] == 200000
                 && calls.iter().filter(|c| c["action"] == "delegate").count() == 1,
             "委派记录不一致"
         );
         None
     };
-    let closed = if !direct && let Some(history) = evidence.get("completion_delivery") {
+    let closed = if recovered {
+        true
+    } else if !direct && let Some(history) = evidence.get("completion_delivery") {
         let record = crate::trial::delivery::from_archive(history)?;
         match last["exit"].as_i64() {
             Some(0) => {
@@ -346,7 +426,7 @@ fn failed(
         "中断与调用记录不一致"
     );
     if !direct && available(&src.join("vault/written.json"))? {
-        handoff(src, live, last, evidence)?;
+        handoff(src, live, writer_call, evidence)?;
     } else {
         writer(src, live, run, evidence, last, author)?;
     }
@@ -359,7 +439,9 @@ fn failed(
                 && c["operation_id"] == format!("{run}-op-{}", i + 1)
                 && c["group_closed"] == true
                 && c["ended_us"].is_u64()
-                && (i + 1 == calls.len() || c["exit"] == 0),
+                && (i + 1 == calls.len()
+                    || c["exit"] == 0
+                    || (recovered && c["call_id"] == writer_call["call_id"] && c["exit"] == 75)),
             "调用未退出或标识冲突"
         );
         if c["actual"].is_null() {

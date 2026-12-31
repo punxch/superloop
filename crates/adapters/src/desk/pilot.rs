@@ -137,7 +137,10 @@ fn reopen(path: &Path, window: &str, pilot: Pilot) -> Result<Store> {
         ensure!(
             f.mode == superloop_core::Mode::B
                 && job.state.mode == Some(f.mode)
-                && job.state.phase == Phase::Running
+                && matches!(
+                    job.state.phase,
+                    Phase::Running | Phase::Reviewing | Phase::Verifying
+                )
                 && !job.state.cancelled
                 && job.receipt.is_none()
                 && f.attempt == job.state.attempt
@@ -281,9 +284,70 @@ fn start(dir: &Path, window: &str, restart: bool) -> Result<(Store, Inbox)> {
     }
 }
 
-pub(crate) fn serve_pilot(dir: &Path, window: &str, restart: bool) -> Result<()> {
+use crate::trial::restart::Recovery;
+
+fn recovery(store: &Store, approval: Option<&str>) -> Result<Option<Recovery>> {
+    let Some(f) = &store.book.active else {
+        return Ok(None);
+    };
+    let state = &store.book.jobs[&f.job].state;
+    let action = match state.phase {
+        Phase::Running => Recovery::Running,
+        Phase::Reviewing => {
+            // Only an explicit approval from this guard can pay for a second
+            // turn. Never derive approval from the order or a task file.
+            let allow_rereview = store.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM requests WHERE id=?1
+                AND EXISTS(SELECT 1 FROM deliveries WHERE request=?1 AND session='pilot')
+                AND json_extract(payload,'$.type')='submit' AND json_extract(payload,'$.order.mode')='B'
+                AND json_array_length(reply,'$.jobs')=1 AND json_extract(reply,'$.jobs[0]')=?2)",
+                rusqlite::params![approval,f.job],|r|r.get(0))?;
+            Recovery::Reviewing { allow_rereview }
+        }
+        Phase::Verifying => Recovery::Verifying {
+            contract: state.contract.clone().context("缺少原合同")?,
+            candidate: state.candidate.clone().context("缺少原候选")?,
+            generation: state.verification,
+        },
+        _ => anyhow::bail!("不可恢复的阶段"),
+    };
+    Ok(Some(action))
+}
+
+pub(super) fn register_reverification(book: &mut Book, event: &Value) -> Result<()> {
+    let f = book.active.as_ref().context("未占用执行位")?;
+    let state = &mut book.jobs.get_mut(&f.job).context("未知任务")?.state;
+    ensure!(
+        event["run"] == f.run
+            && f.mode == superloop_core::Mode::B
+            && event["phase"] == json!(Phase::Verifying)
+    );
+    if state.cancelled {
+        return Ok(());
+    }
+    let generation = state.verification.checked_add(1).context("验收代次耗尽")?;
+    ensure!(
+        state.phase == Phase::Verifying
+            && event["generation"] == generation
+            && state.candidate.as_deref() == Some(field(event, "candidate")?)
+            && state.contract.as_deref() == Some(field(event, "contract")?),
+        "补验登记不符"
+    );
+    state.verification = generation;
+    Ok(())
+}
+
+pub(crate) fn serve_pilot(
+    dir: &Path,
+    window: &str,
+    restart: bool,
+    approval: Option<&str>,
+) -> Result<()> {
     crate::pilot::check_runtime(dir, window)?;
-    let (mut store, inbox) = start(dir, window, restart)?;
+    let (mut store, mut inbox) = start(dir, window, restart)?;
+    if restart {
+        inbox.recovery = recovery(&store, approval)?;
+    }
     let outcome = drive(&mut store, dir, inbox);
     store.commit(
         "close",
@@ -445,7 +509,7 @@ mod tests {
         }
         let (mut store, _) = start(&dir, "sample", false)?;
         let request = json!({
-            "protocol_version":1,"window":"sample","request_id":"r1","session":"local",
+            "protocol_version":1,"window":"sample","request_id":"r1","session":"pilot",
             "op":{"type":"submit","order":{"name":"甲","text":"逐项限幅","mode":mode,"steps":[{"limit":13}]}}
         });
         fs::write(dir.join("inbox/one.txt"), request.to_string())?;
@@ -455,6 +519,62 @@ mod tests {
             &Ready::default(),
         )?;
         Ok((tmp, dir, store))
+    }
+
+    #[test]
+    fn only_the_approved_pilot_request_can_repair_its_sealed_candidate() -> Result<()> {
+        let (_tmp, dir, mut store) = sample_mode("B")?;
+        let mut next = store.book.clone();
+        let f = next
+            .claim(
+                "sample",
+                &Ready {
+                    b: true,
+                    ..Ready::default()
+                },
+            )
+            .context("缺少委派")?;
+        store.commit("claim", json!(f), next.clone())?;
+        next.progress(&f.run, Phase::Reviewing, None)?;
+        store.commit(
+            "progress",
+            json!({"run":f.run,"phase":Phase::Reviewing}),
+            next,
+        )?;
+        drop(store);
+        let (mut store, _) = start(&dir, "sample", true)?;
+        for (approval, expected) in [(None, false), (Some("other"), false), (Some("r1"), true)] {
+            let Some(Recovery::Reviewing { allow_rereview }) = recovery(&store, approval)? else {
+                anyhow::bail!("没有恢复原委派")
+            };
+            assert_eq!(allow_rereview, expected);
+        }
+        let mut next = store.book.clone();
+        next.progress(&f.run, Phase::Verifying, Some(("contract", "candidate")))?;
+        store.commit(
+            "progress",
+            json!({"run":f.run,"phase":Phase::Verifying}),
+            next,
+        )?;
+        drop(store);
+        let (mut store, _) = start(&dir, "sample", true)?;
+        let Some(Recovery::Verifying {
+            contract,
+            candidate,
+            generation,
+        }) = recovery(&store, Some("r1"))?
+        else {
+            anyhow::bail!("没有恢复验收")
+        };
+        let register = json!({"run":f.run,"phase":Phase::Verifying,"contract":contract,
+            "candidate":candidate,"generation":generation+1});
+        let mut changed = register.clone();
+        changed["candidate"] = json!("stale");
+        assert!(register_reverification(&mut store.book, &changed).is_err());
+        register_reverification(&mut store.book, &register)?;
+        assert!(register_reverification(&mut store.book, &register).is_err());
+        assert_eq!(store.book.launches, 1);
+        Ok(())
     }
 
     #[test]

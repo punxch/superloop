@@ -282,6 +282,8 @@ if __name__ == "__main__":
         sys.modules["grant"].ROOT = d.verifier.checker.ROOT = root.parent
         if sys.argv[2] == "prepare":
             prepare(root, os.getppid())
+        elif sys.argv[2] == "before-delegate":
+            prepare(root, os.getppid(), pending=True)
         elif sys.argv[2] == "pending":
             pending_attempt(root)
         elif sys.argv[2] == "rereview":

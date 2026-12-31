@@ -1,7 +1,7 @@
 use super::*;
 mod pending;
 use Fact::*;
-pub(crate) use pending::resume;
+pub(crate) use pending::{Recovery, resume};
 use rustix::process::{Pid, test_kill_process_group};
 use std::{
     os::unix::process::{CommandExt, ExitStatusExt},
@@ -210,6 +210,11 @@ pub(crate) fn seal(spec: &Value, tx: mpsc::Sender<Value>) -> Result<Value> {
 
 pub(crate) fn review(spec: &Value, tx: mpsc::Sender<Value>) -> Result<Value> {
     let mut lab = reopen(spec, tx)?;
+    let decision = confirm_review(&mut lab, true)?;
+    stage_report(&mut lab, decision)
+}
+
+fn confirm_review(lab: &mut Lab, allow_rereview: bool) -> Result<Value> {
     ensure!(lab.state.phase == Phase::Reviewing && lab.state.delegated && lab.state.grant_used);
     let candidate = lab.state.candidate.clone().context("无候选")?;
     let leader: String = lab.db.query_row(
@@ -217,36 +222,52 @@ pub(crate) fn review(spec: &Value, tx: mpsc::Sender<Value>) -> Result<Value> {
         [],
         |r| r.get(0),
     )?;
-    let result = &serde_json::from_str::<Value>(&leader)?["result"];
+    let row = serde_json::from_str::<Value>(&leader)?;
+    let result = &row["result"];
+    let record = pending::sealed_record(lab)?;
+    ensure!(
+        row["call_id"] == record.binding.call
+            && row["operation_id"] == record.binding.operation
+            && result["ack"] == true
+            && result["review"]["accepted"] == true
+            && result["bridge"]["invocation_id"] == record.binding.invocation,
+        "原委派与投递不符"
+    );
     let inspection = delegation::inspect(result, &candidate)?;
     ensure!(
         inspection.last() == Some(&ReviewAfterDelivery)
             && result["writer"] == json_file(&lab.path.join("vault/written.json"))?
     );
-    let decision = recover(
-        &mut lab,
-        vec![
-            CandidateSealed,
-            WriterExitVerified,
-            NoRoleConfirmation,
-            DelegationVerified,
-            DeliveryVerified,
-        ],
-        Effect::Review,
-    )?;
+    let repair = record.snapshot.state == delivery::State::Delivered;
+    let decision = if repair {
+        ensure!(record.rereview.is_none(), "补审已有操作，禁止重放");
+        ensure!(allow_rereview, "未授权本次补审");
+        recover(
+            lab,
+            vec![
+                CandidateSealed,
+                WriterExitVerified,
+                NoRoleConfirmation,
+                DelegationVerified,
+                DeliveryVerified,
+            ],
+            Effect::Review,
+        )?
+    } else {
+        ensure!(record.snapshot.review == Some(true), "未核实原复核答复");
+        Value::Null
+    };
     let mut inspect = Command::new(Kind::Inspect);
     inspect.mode = Some(Mode::B);
     lab.apply(inspect, inspection, Effect::PreserveEvidence)?;
-    let record = pending::sealed_record(&lab)?;
-    if record.snapshot.state == delivery::State::Delivered {
-        pending::review_once(&mut lab, &record, true)?;
-    } else {
-        ensure!(
-            record.snapshot.review == Some(true) && result["review"]["accepted"] == true,
-            "未核实原复核答复"
-        );
+    if repair {
+        pending::review_once(lab, &record, true)?;
     }
-    pending::verified_review(&mut lab, &candidate)?;
+    pending::verified_review(lab, &candidate)?;
+    Ok(decision)
+}
+
+fn stage_report(lab: &mut Lab, decision: Value) -> Result<Value> {
     let path = lab.path.clone();
     let (facts, _) = lab.check_report(&path, false)?.context("验收中断")?;
     complete_report(&lab.state, facts)?;
@@ -272,12 +293,32 @@ pub(crate) fn verify(
 }
 
 fn verify_pending(mut lab: Lab, expected: &Value) -> Result<(Value, Value)> {
+    let result = reverify(&mut lab, Some(expected))?;
+    lab.archive()?;
+    Ok(result)
+}
+
+fn reverify(lab: &mut Lab, expected: Option<&Value>) -> Result<(Value, Value)> {
     ensure!(lab.state.phase == Phase::Verifying && lab.state.grant_used);
     let path = lab.path.join("report.pending");
-    ensure!(&hash(&path)? == expected);
-    let original = json_file(&path)?;
-    let row:String=lab.db.query_row("SELECT data FROM observations WHERE json_extract(data,'$.action')='verify' ORDER BY rowid DESC LIMIT 1",[],|r|r.get(0))?;
+    let row: String = lab.db.query_row(
+        "SELECT data FROM observations ORDER BY rowid DESC LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
     let observed: Value = serde_json::from_str(&row)?;
+    ensure!(
+        observed["action"] == "verify" && observed["exit"] == 0 && observed["group_closed"] == true,
+        "未核实上次验收退出"
+    );
+    if let Some(reference) = expected {
+        ensure!(&hash(&path)? == reference);
+    } else if !path.try_exists()? {
+        // A live supervisor persists the report in its observation transaction.
+        // Isolate that exact copy before issuing a fresh verification.
+        create(&path, &observed["result"])?;
+    }
+    let original = json_file(&path)?;
     ensure!(
         observed["result"] == original
             && observed["operation_id"] == original["operation_id"]
@@ -293,7 +334,29 @@ fn verify_pending(mut lab: Lab, expected: &Value) -> Result<(Value, Value)> {
             && Some(&report.binding.candidate_ref) == lab.state.candidate.as_ref()
             && Some(&report.binding.contract_ref) == lab.state.contract.as_ref()
     );
-    let record = pending::sealed_record(&lab)?;
+    let registration: String = lab.db.query_row(
+        "SELECT data FROM observations WHERE json_extract(data,'$.registration.operation_id')=?1 ORDER BY rowid DESC LIMIT 1",
+        [&report.binding.operation_id],|r|r.get(0))?;
+    let (step, attempt) = lab.step_ids();
+    ensure!(
+        report.binding.step_id == step
+            && report.binding.attempt_id == attempt
+            && serde_json::from_str::<Value>(&registration)?
+                == json!({"registration":report.binding,
+            "verification":lab.state.verification,"environment_ref":report.environment_ref,"phase":Phase::Verifying}),
+        "验收登记不符"
+    );
+    complete_report(
+        &lab.state,
+        report.facts(
+            &report.binding,
+            &report.environment_ref,
+            lab.state.verification,
+        )?,
+    )?;
+    let record = pending::sealed_record(lab)?;
+    ensure!(record.reverify.is_none(), "已存在补验操作");
+
     delivery::authorize_repair(
         &lab.db,
         &record.binding,
@@ -301,7 +364,7 @@ fn verify_pending(mut lab: Lab, expected: &Value) -> Result<(Value, Value)> {
         &lab.ids().0,
     )?;
     let decision = recover(
-        &mut lab,
+        lab,
         vec![
             CandidateSealed,
             ReviewOk,
@@ -314,7 +377,6 @@ fn verify_pending(mut lab: Lab, expected: &Value) -> Result<(Value, Value)> {
     fs::rename(path, lab.path.join("vault/report.isolated"))?;
     let result = lab.accept_step()?;
     ensure!(result["status"] == "pass");
-    lab.archive()?;
     Ok((decision, result))
 }
 

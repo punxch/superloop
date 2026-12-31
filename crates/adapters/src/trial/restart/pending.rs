@@ -28,44 +28,36 @@ use delivery::{Binding, Record};
 fn bound(lab: &Lab, record: &Record) -> Result<()> {
     let key = &record.binding;
     let v = lab.path.join("vault");
-    let grant = json_file(&v.join("permit.json"))?;
+    use delivery::Rejection::*;
+    let grant = json_file(&v.join("permit.json")).context(WrongPermit)?;
     let (step, attempt) = lab.step_ids();
+    ensure!(key.run == lab.job, WrongRun);
+    ensure!(key.epoch == lab.state.epoch, StaleEpoch);
     ensure!(
-        key.run == lab.job
-            && key.epoch == lab.state.epoch
-            && key.project_run.as_deref() == lab.step.as_ref().and_then(step::Step::project_run)
-            && key.permit_ref == hash(v.join("permit.json"))?
-            && grant["job_id"] == lab.job
-            && grant["mode"] == "B"
-            && grant["epoch"] == key.epoch
+        key.project_run.as_deref() == lab.step.as_ref().and_then(step::Step::project_run)
             && grant["step_id"] == step
-            && grant["attempt_id"] == attempt
-            && grant["operation_id"] == key.operation
-            && grant["call_id"] == key.call
-            && grant["contract_ref"] == key.contract_ref
-            && lab.contract["contract_ref"] == key.contract_ref
-            && hash(v.join("contract.json"))? == key.contract_ref
-            && fs::read_to_string(v.join("used"))? == key.permit_ref
-            && hash(v.join("review-units.py"))? == key.candidate_ref
-            && hash(lab.path.join("repo/units.py"))? == key.candidate_ref
-            && hash(lab.path.join("repo/check.py"))? == grant["public_ref"]
-            && !lab.state.frozen
+            && grant["attempt_id"] == attempt,
+        WrongProject
+    );
+    ensure!(grant["mode"] == "B", WrongPermit);
+    ensure!(
+        lab.contract["contract_ref"] == key.contract_ref,
+        WrongContract
+    );
+    ensure!(
+        hash(v.join("review-units.py")).context(CandidateChanged)? == key.candidate_ref,
+        CandidateChanged
+    );
+    ensure!(
+        !lab.state.frozen
             && !lab.state.cancelled
             && !v.join("cancel").try_exists()?
             && !v.join("execution-timeout").try_exists()?,
-        "委派已失效或归属漂移"
+        Expired
     );
-    ensure!(
-        delivery::completion_ref(
-            &json_file(&v.join("handoff.json"))?,
-            &json_file(&v.join("written.json"))?
-        )? == key.completion_ref,
-        delivery::Rejection::EvidenceChanged
-    );
-    host::delegation_closed(&lab.path)?;
     let start = json_file(&v.join("delegate-started.json"))?;
-    ensure!(start["permit_ref"] == key.permit_ref);
-    gone(start["pgid"].as_u64().context("旧主控进程不明")?)?;
+    ensure!(start["permit_ref"] == key.permit_ref, WrongPermit);
+    gone(start["pgid"].as_u64().context(MissingExit)?).context(MissingExit)?;
     lab.check_tools()
 }
 
@@ -79,14 +71,15 @@ fn approval(key: &Binding, v: &Path) -> Result<Value> {
 pub(super) fn sealed_record(lab: &Lab) -> Result<Record> {
     let record = delivery::inspect(&lab.db)?.context("旧版无投递凭据，停止恢复")?;
     bound(lab, &record)?;
-    verify_files(lab)?;
     let key = &record.binding;
+    host::writer_handoff(&lab.path, key, host::GrantStatus::Sealed)?;
+    verify_files(lab)?;
     let v = lab.path.join("vault");
     ensure!(
         lab.state.candidate.as_ref() == Some(&key.candidate_ref)
             && hash(lab.path.join("diff.patch"))? == hash(v.join("review.patch"))?
             && json_file(&v.join("review-allow.json"))? == approval(key, &v)?,
-        "复核材料与封存候选不符"
+        delivery::Rejection::CandidateChanged
     );
     Ok(record)
 }
@@ -121,7 +114,7 @@ pub(super) fn review_once(lab: &mut Lab, record: &Record, repair: bool) -> Resul
             && !v.join("rereview-closed.json").try_exists()?
     );
     let guard = gate(lab)?;
-    host::review_seconds(&lab.path)?;
+    host::review_seconds(&lab.path).context(delivery::Rejection::Expired)?;
     ensure!(
         lab.db.query_row(
             "SELECT sum(coalesce(actual,reserved))<=420000 AND count(actual)=count(*) FROM calls",
@@ -245,13 +238,13 @@ fn reclaim(lab: &mut Lab) -> Result<(Value, Value)> {
         "不可恢复的尝试"
     );
     bound(lab, &record)?;
+    let handoff = host::writer_handoff(&lab.path, key, host::GrantStatus::Used)?;
     let epoch = record.owner.checked_add(1).context("代次耗尽")?;
     if record.intent {
         delivery::recover(&lab.db, key, epoch)?;
         publish(lab)?;
         anyhow::bail!("已提交复核意图，禁止重放");
     }
-    let handoff = host::writer_handoff(&lab.path, key)?;
     for name in [
         "review-allow.json",
         "review-intent.json",
@@ -294,17 +287,64 @@ fn continue_attempt(lab: &mut Lab) -> Result<Value> {
     lab.accept_step()
 }
 
+pub(crate) enum Recovery {
+    Running,
+    Reviewing {
+        allow_rereview: bool,
+    },
+    Verifying {
+        contract: String,
+        candidate: String,
+        generation: u64,
+    },
+}
+
+impl Recovery {
+    fn complete(self, lab: &mut Lab) -> Result<Value> {
+        ensure!(
+            lab.state.mode == Some(Mode::B)
+                && lab
+                    .step
+                    .as_ref()
+                    .and_then(step::Step::project_run)
+                    .is_none()
+        );
+        match self {
+            Self::Running => continue_attempt(lab),
+            Self::Reviewing { allow_rereview } => {
+                confirm_review(lab, allow_rereview)?;
+                lab.accept_step()
+            }
+            Self::Verifying {
+                contract,
+                candidate,
+                generation,
+            } => {
+                ensure!(
+                    lab.state.contract.as_ref() == Some(&contract)
+                        && lab.state.candidate.as_ref() == Some(&candidate)
+                        && lab.state.verification == generation,
+                    "验收代次或输入不符"
+                );
+                Ok(reverify(lab, None)?.1)
+            }
+        }
+    }
+}
+
 pub(crate) fn resume(
+    recovery: Recovery,
     spec: Value,
     send: mpsc::Sender<Value>,
     activity: Option<activity::Recorder>,
 ) -> Result<Value> {
     let root = std::env::current_dir()?.canonicalize()?;
     let runs = root.join("var/phase3-24c");
-    resume_at(root, &runs, spec, send, activity)
+    resume_at(recovery, root, &runs, spec, send, activity)
 }
 
 fn resume_at(
+    recovery: Recovery,
     root: PathBuf,
     runs: &Path,
     spec: Value,
@@ -326,8 +366,13 @@ fn resume_at(
             && fs::read_to_string(v.join("owner.lock"))? == hash(v.join("permit.json"))?
     );
     let mut step = step::Step::from_value(spec, send)?;
-    step.activity = activity;
-    let mut lab = load_lab(root, path, step, true)?;
+    let pending = matches!(recovery, Recovery::Running);
+    // A completed delegate already has a review turn. Never project a
+    // subsequent repair as a second wake or as the original confirmation.
+    if pending {
+        step.activity = activity;
+    }
+    let mut lab = load_lab(root, path, step, pending)?;
     let mut scopes = Vec::new();
     {
         let mut stmt=lab.db.prepare("SELECT data FROM observations WHERE json_extract(data,'$.action')='scope' ORDER BY rowid")?;
@@ -360,7 +405,7 @@ fn resume_at(
         }
         a.begin("delegate");
     }
-    let result = continue_attempt(&mut lab);
+    let result = recovery.complete(&mut lab);
     if let Err(error) = &result {
         if let Some(reason) = error.downcast_ref::<delivery::Rejection>() {
             delivery::note_rejection(&lab.db, *reason)?;

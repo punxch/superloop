@@ -138,7 +138,7 @@ impl Lab {
     pub(super) fn notify(&self) -> Result<()> {
         if let Some(step) = &self.step {
             step.send
-                .send(json!({"run":self.job,"phase":self.state.phase,
+                .send(json!({"run":self.job,"phase":self.state.phase,"generation":self.state.verification,
                 "contract":self.state.contract,"candidate":self.state.candidate}))
                 .context("监督器已断开")?;
         }

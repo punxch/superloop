@@ -1,7 +1,7 @@
 use super::*;
 
-fn interrupted(root: &Path) -> Result<(Value, Binding)> {
-    let run = "R1-J001-S1-T1";
+fn prepared(root: &Path, pending: bool) -> Result<(Value, Lab, i64)> {
+    let run = "P0000000001-J001-S1-T1";
     let path = root.join(run);
     let vault = path.join("vault");
     fs::create_dir(&path)?;
@@ -18,12 +18,17 @@ fn interrupted(root: &Path) -> Result<(Value, Binding)> {
             .arg("-IBS")
             .arg(&script)
             .arg(&path)
-            .arg("pending")
+            .arg(if pending {
+                "pending"
+            } else {
+                "before-delegate"
+            })
             .status()?
             .success()
     );
     for name in [
         B_DISPATCH,
+        B_ENQUEUE,
         "extensions/phase3-24c/grant.py",
         "extensions/phase3-24d/verifier.py",
     ] {
@@ -42,8 +47,51 @@ fn interrupted(root: &Path) -> Result<(Value, Binding)> {
     let baseline = "tests/phase3-24c/project/units.py";
     fs::copy(source.join(baseline), root.join(baseline))?;
     let grant = json_file(&vault.join("permit.json"))?;
+    let mut contract = json_file(&vault.join("contract.json"))?;
+    contract["contract_ref"] = grant["contract_ref"].clone();
+    lab.contract = contract.clone();
+    lab.observe(json!({"step":{"run":run,"job":"J001","step":1,"mode":"B","attempt":1}}))?;
+    let mut submit = Command::new(Kind::Submit);
+    submit.request = Some(run.into());
+    submit.mode = Some(Mode::B);
+    lab.apply(submit, vec![Valid], Effect::Enqueue)?;
+    let mut freeze = Command::new(Kind::Freeze);
+    freeze.plan = vec![Mode::B];
+    freeze.contract = Some(grant["contract_ref"].as_str().unwrap().into());
+    freeze.required = serde_json::from_value(contract["required"].clone())?;
+    lab.apply(freeze, vec![], Effect::PreserveEvidence)?;
+    let mut begin = Command::new(Kind::Start);
+    begin.mode = Some(Mode::B);
+    lab.apply(
+        begin,
+        vec![BridgePresent, RoleBindingValid],
+        Effect::PrepareAuthor,
+    )?;
+    let gone_pid = Process::new("/usr/bin/true").process_group(0).spawn()?;
+    let pid = gone_pid.id();
+    gone_pid.wait_with_output()?;
+    for n in 1..=2 {
+        let op = format!("{run}-op-{n}");
+        let call = format!("{run}-call-{n}");
+        lab.db.execute(
+            "INSERT INTO calls VALUES(?1,?2,'scope',80000,?3,1,0,?3)",
+            params![op, call, start],
+        )?;
+        lab.observe(
+            json!({"operation_id":op,"call_id":call,"action":"scope","exit":0,"actual":1,
+            "pgid":pid,"group_closed":true,"result":{"files":["units.py"],"thread":format!("scope-{n}")}}),
+        )?;
+    }
+    lab.calls = 2;
+    Ok((spec, lab, start))
+}
+
+fn interrupted(root: &Path) -> Result<(Value, Binding)> {
+    let (spec, lab, start) = prepared(root, true)?;
+    let vault = lab.path.join("vault");
+    let grant = json_file(&vault.join("permit.json"))?;
+    let run = lab.job.as_str();
     let writer = json_file(&vault.join("written.json"))?;
-    let contract = json_file(&vault.join("contract.json"))?;
     let key = Binding {
         run: run.into(),
         project_run: None,
@@ -59,35 +107,6 @@ fn interrupted(root: &Path) -> Result<(Value, Binding)> {
         )?,
         candidate_ref: writer["candidate_ref"].as_str().unwrap().into(),
     };
-    lab.observe(json!({"step":{"run":run,"job":"J001","step":1,"mode":"B","attempt":1}}))?;
-    let mut submit = Command::new(Kind::Submit);
-    submit.request = Some(run.into());
-    submit.mode = Some(Mode::B);
-    lab.apply(submit, vec![Valid], Effect::Enqueue)?;
-    let mut freeze = Command::new(Kind::Freeze);
-    freeze.plan = vec![Mode::B];
-    freeze.contract = Some(key.contract_ref.clone());
-    freeze.required = serde_json::from_value(contract["required"].clone())?;
-    lab.apply(freeze, vec![], Effect::PreserveEvidence)?;
-    let mut begin = Command::new(Kind::Start);
-    begin.mode = Some(Mode::B);
-    lab.apply(
-        begin,
-        vec![BridgePresent, RoleBindingValid],
-        Effect::PrepareAuthor,
-    )?;
-    for n in 1..=2 {
-        let op = format!("{run}-op-{n}");
-        let call = format!("{run}-call-{n}");
-        lab.db.execute(
-            "INSERT INTO calls VALUES(?1,?2,'scope',80000,?3,1,0,?3)",
-            params![op, call, start],
-        )?;
-        lab.observe(
-            json!({"operation_id":op,"call_id":call,"action":"scope","exit":0,"actual":1,
-            "pgid":writer["pgid"],"group_closed":true,"result":{"files":["units.py"],"thread":format!("scope-{n}")}}),
-        )?;
-    }
     lab.db.execute(
         "INSERT INTO calls VALUES(?1,?2,'delegate',200000,?3,NULL,NULL,NULL)",
         params![key.operation, key.call, start],
@@ -107,6 +126,7 @@ fn pending_recovery_finishes_once_without_a_second_writer() -> Result<()> {
     delivery::claim(&db, &key, 1)?;
     let trace = activity::Recorder::new(&key.run);
     let result = resume_at(
+        Recovery::Running,
         root.into(),
         root,
         spec.clone(),
@@ -122,7 +142,7 @@ fn pending_recovery_finishes_once_without_a_second_writer() -> Result<()> {
     assert_eq!(result["status"], "pass");
     assert_eq!(result["tokens"], 31);
     assert_eq!(rx.try_iter().count(), 2);
-    assert!(resume_at(root.into(), root, spec, tx, None).is_err());
+    assert!(resume_at(Recovery::Running, root.into(), root, spec, tx, None).is_err());
     let record = delivery::inspect(&db)?.unwrap();
     assert_eq!((record.owner, record.snapshot.review), (2, Some(true)));
     for role in ["delegate", "rereview"] {
@@ -141,6 +161,34 @@ fn pending_recovery_finishes_once_without_a_second_writer() -> Result<()> {
 }
 
 #[test]
+fn changed_candidate_records_reason_without_reissuing() -> Result<()> {
+    let dir = host::offline::workspace()?;
+    let root = dir.path();
+    let (spec, key) = interrupted(root)?;
+    let path = root.join(&key.run);
+    fs::write(path.join("repo/units.py"), b"drift")?;
+    let (tx, _rx) = mpsc::channel();
+    assert!(resume_at(Recovery::Running, root.into(), root, spec, tx, None).is_err());
+    let db = Connection::open(path.join("vault/supervisor.sqlite3"))?;
+    assert!(
+        delivery::inspect(&db)?
+            .unwrap()
+            .rejections
+            .contains(&delivery::Rejection::CandidateChanged)
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT sum(reserved) FROM calls WHERE actual IS NULL",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        200000
+    );
+    assert!(!path.join("vault/rereview-intent.json").exists());
+    Ok(())
+}
+
+#[test]
 fn changed_sender_usage_cannot_settle_a_pending_attempt() -> Result<()> {
     let dir = host::offline::workspace()?;
     let root = dir.path();
@@ -151,7 +199,7 @@ fn changed_sender_usage_cannot_settle_a_pending_attempt() -> Result<()> {
     edited["dispatch"]["usage"]["input_tokens"] = json!(12);
     fs::write(file, serde_json::to_vec(&edited)?)?;
     let (tx, _rx) = mpsc::channel();
-    assert!(resume_at(root.into(), root, spec, tx, None).is_err());
+    assert!(resume_at(Recovery::Running, root.into(), root, spec, tx, None).is_err());
     let db = Connection::open(path.join("supervisor.sqlite3"))?;
     assert_eq!(
         db.query_row(
@@ -180,7 +228,7 @@ fn interrupted_intent_holds_reservation_without_replaying() -> Result<()> {
     let db = Connection::open(root.join(&key.run).join("vault/supervisor.sqlite3"))?;
     delivery::claim(&db, &key, 1)?;
     delivery::intent(&db, &key, 1)?;
-    let err = resume_at(root.into(), root, spec, tx, None).unwrap_err();
+    let err = resume_at(Recovery::Running, root.into(), root, spec, tx, None).unwrap_err();
     ensure!(err.to_string().contains("禁止重放"), "{err:#}");
     assert_eq!(
         delivery::inspect(&db)?.unwrap().snapshot.state,
@@ -269,5 +317,117 @@ fn delivered_repair_and_report_reverification_do_not_repeat_the_writer() -> Resu
     );
     assert_eq!(json_file(&path.join("vault/report.isolated"))?, report);
     assert!(!pending.exists());
+    Ok(())
+}
+
+fn sealed(root: &Path) -> Result<(Value, Lab, Value)> {
+    let (spec, mut lab, _) = prepared(root, false)?;
+    let (tx, _rx) = mpsc::channel();
+    lab.step = Some(step::Step::from_value(spec.clone(), tx)?);
+    let permit = json_file(&lab.path.join("vault/permit.json"))?;
+    let result = lab.call("delegate", "delegate", Value::Null)?;
+    lab.seal(&permit, &result["writer"])?;
+    ensure!(sealed_record(&lab)?.snapshot.state == delivery::State::Delivered);
+    Ok((spec, lab, result))
+}
+
+#[test]
+fn sealed_pilot_cannot_replay_an_unapproved_review() -> Result<()> {
+    let dir = host::offline::workspace()?;
+    let root = dir.path();
+    let (spec, lab, _) = sealed(root)?;
+    let (tx, _rx) = mpsc::channel();
+    let err = resume_at(
+        Recovery::Reviewing {
+            allow_rereview: false,
+        },
+        root.into(),
+        root,
+        spec,
+        tx,
+        None,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("未授权"), "{err:#}");
+    assert_eq!(
+        lab.db.query_row(
+            "SELECT count(*) FROM calls WHERE role='rereview'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn sealed_pilot_repairs_only_the_missing_confirmation() -> Result<()> {
+    let dir = host::offline::workspace()?;
+    let root = dir.path();
+    let (spec, lab, _) = sealed(root)?;
+    let (tx, rx) = mpsc::channel();
+    let result = resume_at(
+        Recovery::Reviewing {
+            allow_rereview: true,
+        },
+        root.into(),
+        root,
+        spec,
+        tx,
+        None,
+    )?;
+    let record = delivery::inspect(&lab.db)?.unwrap();
+    assert_eq!(
+        (record.snapshot.review, record.rereview_passed),
+        (None, Some(true))
+    );
+    assert_eq!(result["tokens"], 41);
+    assert_eq!(result["status"], "pass");
+    assert_eq!(rx.try_iter().count(), 1);
+    assert_eq!(
+        lab.db.query_row(
+            "SELECT count(*) FROM calls WHERE role='delegate'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn sealed_pilot_reverification_is_bound_to_the_original_observation() -> Result<()> {
+    let dir = host::offline::workspace()?;
+    let root = dir.path();
+    let (spec, mut lab, result) = sealed(root)?;
+    host::acknowledge_sealed(&lab.db, &lab.path, &result, None)?;
+    confirm_review(&mut lab, false)?;
+    let path = lab.path.clone();
+    lab.check_report(&path, false)?.context("没有原始报告")?;
+    let recovery = Recovery::Verifying {
+        contract: lab.state.contract.clone().unwrap(),
+        candidate: lab.state.candidate.clone().unwrap(),
+        generation: lab.state.verification,
+    };
+    let (tx, rx) = mpsc::channel();
+    let result = resume_at(recovery, root.into(), root, spec, tx, None)?;
+    assert_eq!(result["tokens"], 31);
+    assert_eq!(result["status"], "pass");
+    assert_eq!(rx.recv()?["generation"], lab.state.verification + 1);
+    assert_eq!(
+        lab.db.query_row(
+            "SELECT count(*) FROM calls WHERE role='rereview'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        0
+    );
+    assert!(path.join("vault/report.isolated").is_file());
+    assert_eq!(
+        lab.db
+            .query_row("SELECT count(*) FROM trial_receipt", [], |r| r
+                .get::<_, i64>(0))?,
+        1
+    );
     Ok(())
 }

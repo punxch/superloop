@@ -22,6 +22,7 @@ const RUNS: &str = "var/phase3-24c";
 pub const HELP: &str = "superloop pilot  3.27 本机试用，仅限内置临时工程
   doctor | version                     检查版本、环境和当前入口
   activate 0.3.27+4.4 | start              选择已安装试用版，手动前台启动
+  start --allow-rereview-for 请求号      仅授权本窗该 B 请求一次只读补审，消耗模型额度
   switch 0.3.27+4.4|0.3.27              停机核账后切换，回到首版只开放查询
   switch 0.3.27+4.3                     两版都未开过窗口时恢复上一版
   project 窗口 请求号 工程 A|B          派发 pure|multi|database|web|modules，消耗模型额度
@@ -593,7 +594,8 @@ pub fn execute(args: &[String]) -> Result<()> {
         ["reconcile", run] => crate::trial::reconcile(run)?,
         ["switch", v] => switch::select(v)?,
         ["activate", v] => activate(v)?,
-        ["start"] => return guard::start(),
+        ["start"] => return guard::start(None),
+        ["start", "--allow-rereview-for", request] => return guard::start(Some(request)),
         rest => manage(rest)?,
     };
     println!("{}", serde_json::to_string(&value)?);

@@ -115,16 +115,10 @@ fn verify_answers(record: &delivery::Record, call: &Value, rows: &[Value]) -> Re
         ensure!(call["exit"] == 0);
         (&result["review"], call)
     };
-    let material = &answer["material"];
     ensure!(
         repairs.next().is_none()
             && answer["accepted"] == passed
-            && material["invocation_id"] == key.invocation
-            && material["permit_ref"] == key.permit_ref
-            && material["candidate_ref"] == key.candidate_ref
-            && material["contract_ref"] == key.contract_ref
-            && material["operation_id"] == review_call["operation_id"]
-            && material["call_id"] == review_call["call_id"],
+            && matches_material(key, &answer["material"], review_call),
         "投递与答复不符"
     );
     if let Some(op) = &record.reverify {
@@ -140,4 +134,13 @@ fn verify_answers(record: &delivery::Record, call: &Value, rows: &[Value]) -> Re
         );
     }
     Ok(())
+}
+
+pub(super) fn matches_material(key: &delivery::Binding, material: &Value, call: &Value) -> bool {
+    material["invocation_id"] == key.invocation
+        && material["permit_ref"] == key.permit_ref
+        && material["candidate_ref"] == key.candidate_ref
+        && material["contract_ref"] == key.contract_ref
+        && material["operation_id"] == call["operation_id"]
+        && material["call_id"] == call["call_id"]
 }

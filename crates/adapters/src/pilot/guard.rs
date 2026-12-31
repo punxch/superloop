@@ -76,7 +76,9 @@ pub(super) fn worker(w: &str) -> Result<()> {
     writeln!(owner, "{}", std::process::id())?;
     owner.sync_all()?;
     snapshot_owner(&dir, attempt)?;
-    crate::desk::serve_pilot(&dir, w, attempt != 0)?;
+    let approval = ticket["rereview_for"].as_str();
+    ensure!(approval.is_none_or(identifier));
+    crate::desk::serve_pilot(&dir, w, attempt != 0, approval)?;
     let state = card(&dir, w)?;
     ensure!(
         state["open"] == false
@@ -182,7 +184,7 @@ fn seal_fault(dir: &Path, w: &str, n: u64, pid: u32) -> Result<()> {
 
 // Only the parent that reaped the workers may carry these observations
 // into the final transition. Never reconstruct them from files on restart.
-fn supervise(dir: &Path, w: &str) -> Result<Option<Vec<Value>>> {
+fn supervise(dir: &Path, w: &str, approval: Option<&str>) -> Result<Option<Vec<Value>>> {
     let mut exits = Vec::new();
     for n in 0..=2 {
         if n > 0 {
@@ -199,7 +201,7 @@ fn supervise(dir: &Path, w: &str) -> Result<Option<Vec<Value>>> {
             .prefix("ticket")
             .rand_bytes(22)
             .tempfile_in(dir)?;
-        let args = json!({"name":ticket.path().file_name().unwrap().to_str().unwrap(),"attempt":n});
+        let args = json!({"name":ticket.path().file_name().unwrap().to_str().unwrap(),"attempt":n,"rereview_for":approval});
         serde_json::to_writer(ticket.as_file(), &args)?;
         ticket.as_file().sync_all()?;
         let mut child = Command::new(std::env::current_exe()?)
@@ -226,7 +228,8 @@ fn supervise(dir: &Path, w: &str) -> Result<Option<Vec<Value>>> {
     Ok(Some(exits))
 }
 
-pub(super) fn start() -> Result<()> {
+pub(super) fn start(approval: Option<&str>) -> Result<()> {
+    ensure!(approval.is_none_or(identifier), "无效补审请求号");
     let base = home()?;
     let gate = admin(&base)?;
     let mut state = control(&base)?;
@@ -260,7 +263,7 @@ pub(super) fn start() -> Result<()> {
         json!({"window":w,"guard":state.owner,"version":VERSION})
     );
     std::io::stdout().flush()?;
-    let outcome = supervise(&dir, w);
+    let outcome = supervise(&dir, w, approval);
     let _gate = admin(&base)?;
     ensure!(state.root == identity(&base)? && control(&base)?.owner == state.owner);
     // Keep stop commands out between sealing the evidence and publishing

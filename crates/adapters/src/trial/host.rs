@@ -10,7 +10,7 @@ pub(super) use failure::delegation_closed;
 mod handoff;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use handoff::offline;
-pub(super) use handoff::{acknowledge_sealed, writer_handoff};
+pub(super) use handoff::{GrantStatus, acknowledge_sealed, writer_handoff};
 mod review;
 pub(super) use review::host_review;
 pub(super) mod reconcile;

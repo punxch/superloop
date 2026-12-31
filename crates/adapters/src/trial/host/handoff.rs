@@ -27,8 +27,17 @@ pub(in crate::trial) struct WriterHandoff {
     pub usage: u64,
 }
 
+pub(in crate::trial) enum GrantStatus {
+    Used,
+    Sealed,
+}
+
 // Live admission and crash recovery must use the same writer and meter evidence.
-pub(in crate::trial) fn writer_handoff(path: &Path, key: &Binding) -> Result<WriterHandoff> {
+pub(in crate::trial) fn writer_handoff(
+    path: &Path,
+    key: &Binding,
+    status: GrantStatus,
+) -> Result<WriterHandoff> {
     use Rejection::*;
     let vault = path.join("vault");
     failure::delegation_closed(path).context(MissingExit)?;
@@ -66,7 +75,12 @@ pub(in crate::trial) fn writer_handoff(path: &Path, key: &Binding) -> Result<Wri
             && writer["permit_ref"] == key.permit_ref
             && request["permit_ref"] == key.permit_ref
             && failure::bytes(&vault.join("used"))? == key.permit_ref.as_bytes()
-            && !vault.join("revoked").try_exists()?,
+            && match status {
+                GrantStatus::Used => !vault.join("revoked").try_exists()?,
+                GrantStatus::Sealed =>
+                    failure::bytes(&vault.join("revoked")).context(WrongPermit)?
+                        == key.permit_ref.as_bytes(),
+            },
         WrongPermit
     );
     review_seconds(path).context(Expired)?;
@@ -194,7 +208,7 @@ impl<'a> Controller<'a> {
 
     fn authorize(&mut self) -> Result<()> {
         let vault = self.path.join("vault");
-        let handoff = writer_handoff(self.path, &self.key)?;
+        let handoff = writer_handoff(self.path, &self.key, GrantStatus::Used)?;
         let key = &mut self.key;
         let request = handoff.request;
         let bytes = handoff.bytes;

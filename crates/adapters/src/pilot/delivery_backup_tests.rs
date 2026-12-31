@@ -61,6 +61,16 @@ fn setup(path: &Path, run: &str) -> Result<(Connection, Binding)> {
 }
 
 fn evidence(path: &Path, db: &Connection, key: &Binding, success: bool) -> Result<()> {
+    write_evidence(path, db, key, success, |_| {})
+}
+
+fn write_evidence(
+    path: &Path,
+    db: &Connection,
+    key: &Binding,
+    success: bool,
+    alter: fn(&mut [Value]),
+) -> Result<()> {
     let run = &key.run;
     let (_, writer) = terminal(key);
     write(
@@ -68,8 +78,9 @@ fn evidence(path: &Path, db: &Connection, key: &Binding, success: bool) -> Resul
         &serde_json::to_vec(&writer)?,
     )?;
     let record = delivery::inspect(db)?.unwrap();
-    let resumed = record.owner > 1 || record.rereview.is_some();
-    let answered = success || record.snapshot.review == Some(false);
+    let resumed = record.owner > key.epoch;
+    let repair = record.rereview.is_some();
+    let answered = success || repair || record.snapshot.review == Some(false);
     let actual = if resumed {
         Some(8)
     } else if answered {
@@ -105,7 +116,7 @@ fn evidence(path: &Path, db: &Connection, key: &Binding, success: bool) -> Resul
     if resumed {
         result["interrupted"] = json!(true);
     } else if answered {
-        result["review"] = json!({"accepted":success,"material":material});
+        result["review"] = json!({"accepted":success || repair,"material":material});
     }
     observations.push(json!({"operation_id":key.operation,"call_id":key.call,
         "action":"delegate","adapter":"delegate","reserved":200000,"started_us":1,"ended_us":2,"pgid":2147483644,
@@ -115,9 +126,22 @@ fn evidence(path: &Path, db: &Connection, key: &Binding, success: bool) -> Resul
         "INSERT INTO calls VALUES(?1,?2,'delegate',200000,1,?3,?4,2)",
         rusqlite::params![key.operation, key.call, actual, exit],
     )?;
-    if resumed {
-        let op = format!("{run}-op-4");
-        let call = format!("{run}-call-4");
+    if resumed || repair {
+        let seal = format!("{run}-op-4");
+        let seal_call = format!("{run}-call-4");
+        db.execute(
+            "INSERT INTO calls VALUES(?1,?2,'seal',0,2,0,0,3)",
+            [&seal, &seal_call],
+        )?;
+        observations.push(
+            json!({"operation_id":seal,"call_id":seal_call,"action":"seal",
+            "adapter":"grant","reserved":0,"actual":0,"started_us":2,"ended_us":3,
+            "pgid":2147483645,"group_closed":true,"exit":0,
+            "result":{"candidate_ref":key.candidate_ref,"permit_ref":key.permit_ref,
+                "contract_ref":key.contract_ref,"revoked":true,"lock_released":true}}),
+        );
+        let op = format!("{run}-op-5");
+        let call = format!("{run}-call-5");
         material["operation_id"] = json!(op);
         material["call_id"] = json!(call);
         db.execute(
@@ -126,7 +150,8 @@ fn evidence(path: &Path, db: &Connection, key: &Binding, success: bool) -> Resul
         )?;
         observations.push(json!({"operation_id":op,"call_id":call,"action":"rereview",
             "adapter":"codex_actor","reserved":80000,"actual":4,"started_us":3,"ended_us":4,
-            "exit":0,"group_closed":true,"result":{"accepted":true,"material":material}}));
+            "pgid":2147483646,"exit":0,"group_closed":true,
+            "result":{"accepted":success,"material":material,"usage":{"input_tokens":3,"output_tokens":1}}}));
     }
     let mut proof = vec![];
     let mut receipts = vec![];
@@ -151,6 +176,7 @@ fn evidence(path: &Path, db: &Connection, key: &Binding, success: bool) -> Resul
             unsettled.push(&key.call);
         }
     }
+    alter(&mut observations);
     for row in &observations {
         db.execute("INSERT INTO observations VALUES(?1)", [row.to_string()])?;
     }
@@ -226,7 +252,7 @@ fn accepted(resume: bool) -> Result<()> {
     assert_eq!(manifest["deliveries"][&f.run]["owner"], owner);
     assert_eq!(
         manifest["operations"][&f.run].as_array().unwrap().len(),
-        if resume { 4 } else { 3 }
+        if resume { 5 } else { 3 }
     );
     assert_eq!(
         manifest["deliveries"][&f.run]["snapshot"]["state"],
@@ -234,6 +260,114 @@ fn accepted(resume: bool) -> Result<()> {
     );
     assert_eq!(manifest["deliveries"][&f.run]["snapshot"]["review"], true);
     assert_eq!(manifest["proofs"][&f.run]["candidate"], key.candidate_ref);
+    Ok(())
+}
+
+#[test]
+fn reclaimed_review_rejection_survives_isolated_window_restore() -> Result<()> {
+    rejected_after_recovery(false, None)
+}
+
+#[test]
+fn separate_rejection_preserves_the_original_unconfirmed_delivery() -> Result<()> {
+    rejected_after_recovery(true, None)
+}
+
+#[test]
+fn recovered_rejection_requires_bound_answers_meter_and_process_exit() -> Result<()> {
+    rejected_after_recovery(
+        true,
+        Some(|calls| calls[2]["result"]["review"]["material"]["candidate_ref"] = json!("foreign")),
+    )?;
+    rejected_after_recovery(
+        true,
+        Some(|calls| calls[4]["result"]["usage"]["input_tokens"] = json!(7)),
+    )?;
+    rejected_after_recovery(
+        false,
+        Some(|calls| calls[2]["result"]["interrupted"] = json!(false)),
+    )?;
+    rejected_after_recovery(false, Some(|calls| calls[4]["pgid"] = json!(0)))?;
+    rejected_after_recovery(false, Some(|calls| calls[2]["pgid"] = json!(0)))?;
+    rejected_after_recovery(
+        false,
+        Some(|calls| calls[4]["result"]["material"]["call_id"] = json!("old")),
+    )?;
+    Ok(())
+}
+
+fn rejected_after_recovery(repair: bool, alter: Option<fn(&mut [Value])>) -> Result<()> {
+    let (dir, mut store, f) = tests::claimed_with("B")?;
+    let runs = dir.path().canonicalize()?.join("runs");
+    let path = runs.join(&f.run);
+    let (db, key) = setup(&path, &f.run)?;
+    delivery::claim(&db, &key, 1)?;
+    if repair {
+        let op = format!("{}-op-5", f.run);
+        delivery::intent(&db, &key, 1)?;
+        delivery::delivered(&db, &key, 1)?;
+        delivery::authorize_repair(&db, &key, delivery::Repair::Rereview, &op)?;
+        delivery::finish_rereview(&db, &key, &op, false)?;
+        delivery::stop(&db, &key, 1, delivery::Reason::Uncertain)?;
+    } else {
+        assert!(delivery::recover(&db, &key, 2)?);
+        delivery::intent(&db, &key, 2)?;
+        delivery::acknowledge(&db, &key, 2, false)?;
+    }
+    write_evidence(&path, &db, &key, false, alter.unwrap_or(|_| {}))?;
+    let history = delivery::archive(&db)?.unwrap();
+    drop(db);
+    let (request, _) = terminal(&key);
+    write(&path.join("vault/revoked"), key.permit_ref.as_bytes())?;
+    write(&path.join("vault/review-units.py"), b"units")?;
+    write(&path.join("vault/review.patch"), b"patch")?;
+    for name in ["handoff.json", "review-allow.json"] {
+        write(
+            &path.join("vault").join(name),
+            &serde_json::to_vec(&request)?,
+        )?;
+    }
+    let mut next = store.book.clone();
+    next.isolate("复核未通过");
+    store.commit("finish", json!({"status":"error"}), next)?;
+    tests::close(&dir, store)?;
+    let archive = TempDir::new()?;
+    let source = archive.path().canonicalize()?;
+    let result = build(
+        &dir.path().canonicalize()?,
+        &runs,
+        "pilot",
+        &source,
+        None,
+        false,
+    );
+    if alter.is_some() {
+        assert!(result.is_err(), "伪造的复核证据不得生成备份");
+        return Ok(());
+    }
+    let pin = result?;
+    dir.close()?;
+    let out = TempDir::new()?;
+    let copy = out.path().canonicalize()?;
+    let restored = restore(&source, "pilot", pin["sha256"].as_str().unwrap(), &copy)?;
+    assert_eq!(restored["receipts"], 0);
+    assert_eq!(restored["unsettled"], json!({}));
+    let manifest: Value = serde_json::from_slice(&read(&copy.join("manifest.json"))?)?;
+    assert_eq!(manifest["operations"][&f.run].as_array().unwrap().len(), 5);
+    assert_eq!(manifest["interrupted"][&f.run]["writer_closed"], true);
+    let run = copy.join("runs").join(&f.run);
+    let ledger = stopped_db(&run.join("vault/supervisor.sqlite3"))?;
+    assert_eq!(delivery::archive(&ledger)?, Some(history));
+    let record = delivery::inspect(&ledger)?.unwrap();
+    assert_eq!(record.owner, if repair { 1 } else { 2 });
+    assert_eq!(record.snapshot.review, (!repair).then_some(false));
+    assert_eq!(record.rereview_passed, repair.then_some(false));
+    let evidence: Value = serde_json::from_slice(&read(&run.join("evidence.json"))?)?;
+    assert_eq!(evidence["proofs"], json!([]));
+    let calls = &evidence["observations"];
+    assert_eq!(calls[2]["exit"], if repair { 0 } else { 75 });
+    assert_eq!(calls[2]["actual"], if repair { 12 } else { 8 });
+    assert_eq!(calls[4]["actual"], 4);
     Ok(())
 }
 
