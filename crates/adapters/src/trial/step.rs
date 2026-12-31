@@ -10,6 +10,7 @@ struct Spec {
     job: String,
     step: u64,
     mode: Mode,
+    project_run: Option<String>,
     #[serde(flatten)]
     settings: Settings,
 }
@@ -47,6 +48,10 @@ impl Step {
 
     pub(super) fn delay(&self) -> u64 {
         self.spec.settings.delay
+    }
+
+    pub(super) fn project_run(&self) -> Option<&str> {
+        self.spec.project_run.as_deref()
     }
 }
 

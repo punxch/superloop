@@ -16,13 +16,28 @@ impl Lab {
                 && self.state.mode == Some(mode)
                 && !self.state.grant_used
         );
-        let permit = json!({
+        let mut permit = json!({
        "job_id":self.job,"step_id":step,"attempt_id":attempt,"epoch":self.state.epoch,
        "operation_id":op,"call_id":call,"mode":mode,"files":["units.py"],"expires":now()/1_000_000+360,
        "contract_ref":self.contract["contract_ref"],"baseline_ref":self.contract["baseline_ref"],"public_ref":self.contract["public_ref"],
        "dev":target.dev(),"ino":target.ino(),"baseline_mtime_ns":ns(target.mtime(),target.mtime_nsec()),
        "public_dev":public.dev(),"public_ino":public.ino(),"public_mtime_ns":ns(public.mtime(),public.mtime_nsec()),
        "public_ctime_ns":ns(public.ctime(),public.ctime_nsec())});
+        if let Some(parent) = self.step.as_ref().and_then(step::Step::project_run) {
+            ensure!(
+                mode == Mode::B
+                    && superloop_contracts::desk::identifier(parent)
+                    && parent != self.job
+            );
+            let vault = self.root.join("var/phase3-24c").join(parent).join("vault");
+            let info = fs::symlink_metadata(&vault)?;
+            ensure!(
+                vault.canonicalize()? == vault
+                    && info.is_dir()
+                    && !vault.join("cancel").try_exists()?
+            );
+            permit["project"] = json!({"run":parent,"dev":info.dev(),"ino":info.ino()});
+        }
         create(&self.path.join("vault/permit.json"), &permit)?;
         self.observe(json!({"issued":op,"call":call,"scope":permit["files"],"mode":mode}))?;
         Ok(permit)

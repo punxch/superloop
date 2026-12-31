@@ -8,6 +8,20 @@ from compare import clock_bounds, compare, stages, writer_sample
 
 
 class Trial(unittest.TestCase):
+    def test_split_turns_cannot_move_costs_across_wake(self):
+        def usage(n):
+            return dict(input_tokens=n*8, output_tokens=n, cached_input_tokens=n*3)
+
+        lead = dict(started_ns=1_000_000, ended_ns=3_000_000, usage=usage(5),
+                    dispatch_stage_count=2, dispatch=dict(usage=usage(2)), review=dict(usage=usage(3)),
+                    leader_stages=[dict(usage(1), stage=name, at_ns=2_000_000+i)
+                                   for i, name in enumerate(["delegate", "final", "diff", "public", "final"])])
+        self.assertEqual(len(stages(lead)), 5)
+        for change in (dict(dispatch_stage_count=1), dict(dispatch_stage_count=None),
+                       dict(dispatch=dict(usage=usage(1)), review=dict(usage=usage(4)))):
+            with self.assertRaises(ValueError):
+                stages(dict(lead, **change))
+
     def test_queue_interval_uses_each_endpoint_clock(self):
         begin = dict(wall_ns=100_000_000, mono_ns=0)
         end = dict(start_ns=1_000_000, elapsed_ns=500_000_000, mono_ns=504_000_000, wall_ns=684_000_000)

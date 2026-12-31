@@ -12,7 +12,9 @@ extensions/pilot/editor.py
 extensions/pilot/direct.py
 extensions/pilot/direct_writer.py
 extensions/pilot/scope_actor.py
-extensions/pilot/bridge.mjs
+extensions/pilot/scoped/dispatch.py
+extensions/pilot/scoped/enqueue.mjs
+extensions/pilot/scoped/bridge.mjs
 extensions/pilot/project_git.py
 extensions/phase3-24d/variant.py
 extensions/phase3-24d/verifier.py

@@ -50,6 +50,33 @@ pub(crate) fn pilot_card(store: &Store, open: bool) -> Result<String> {
     Ok(card)
 }
 
+// The menu-bar app never needs the full book, order text, receipts or database.
+// This disposable projection must not affect the supervisor or recovery protocol.
+fn monitor(store: &Store, open: bool) -> Value {
+    let book = &store.book;
+    let active = book.active.as_ref().map(|f| &f.job);
+    let selected = active
+        .or_else(|| {
+            book.jobs
+                .iter()
+                .find(|(_, j)| j.state.phase == Phase::Blocked)
+                .map(|(id, _)| id)
+        })
+        .or_else(|| book.ready.front())
+        .or_else(|| book.jobs.keys().next_back());
+    let task = selected.and_then(|id| {
+        let j = book.jobs.get(id)?;
+        Some(json!({"id":id,"mode":j.order.mode,"phase":j.state.phase,
+            "pause_pending": j.state.pause && active.is_some() && !j.state.cancelled,
+            "run":book.active.as_ref().map(|f| &f.run),
+            "receipt":j.state.success && j.receipt.as_ref().is_some_and(|receipt|
+                j.proofs.last().is_some_and(|p| receipt == &format!("OK-{}",p.run)))}))
+    });
+    json!({"window":store.window,"pid":std::process::id(),"seq":book.seq,"open":open,
+        "pending":book.ready.len(),"frozen":book.frozen,"task":task,
+        "completed":book.jobs.values().filter(|j| j.state.success && j.receipt.is_some()).count()})
+}
+
 pub(super) fn publish(store: &Store, dir: &Path, open: bool) -> Result<()> {
     let open = open && !store.book.frozen && !dir.join("STOP").try_exists()?;
     let card = pilot_card(store, open)?;
@@ -64,6 +91,7 @@ pub(super) fn publish(store: &Store, dir: &Path, open: bool) -> Result<()> {
     if !path.try_exists()? {
         archive(&path, card.as_bytes())?;
     }
+    let _ = crate::pilot::save(&dir.join("monitor.json"), &monitor(store, open));
     Ok(())
 }
 

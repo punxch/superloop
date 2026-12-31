@@ -739,3 +739,99 @@ fn pure_orders_keep_mode_and_card_reads_do_not_deliver() -> Result<()> {
     assert_eq!(counts, (2, 0, 0));
     Ok(())
 }
+
+#[test]
+fn worker_signals_completion_after_the_last_progress_event() {
+    let (send, release) = mpsc::channel();
+    let worker = Worker::start(move |tx| {
+        tx.send(json!("last")).unwrap();
+        drop(tx);
+        release.recv().unwrap();
+        Ok(json!("result"))
+    });
+    assert_eq!(worker.events.recv().unwrap(), "last");
+    assert_eq!(worker.events.try_recv(), Err(mpsc::TryRecvError::Empty));
+    send.send(()).unwrap();
+    assert!(worker.events.recv().is_err());
+    assert_eq!(worker.handle.join().unwrap().unwrap(), "result");
+    let failed = Worker::start(|_| panic!("worker stopped"));
+    assert!(failed.events.recv().is_err());
+    assert!(failed.handle.join().is_err());
+}
+
+#[test]
+fn task_status_only_reports_the_requested_job_and_committed_result() -> Result<()> {
+    use crate::pilot::task_status;
+    let mut lab = new();
+    let mut scoped = submit("private");
+    scoped["order"]["mode"] = json!("B");
+    lab.cmd("first", scoped);
+    lab.cmd("second", submit("private"));
+    let view = |l: &Lab| json!({"window":"window","book":l.s.book,"open":true,"card":"private"});
+    let read = |l: &Lab, id: &str| task_status(view(l), "window", id);
+    assert!(task_status(view(&lab), "other", "J001").is_err());
+    for invalid in ["private", "J1", "J001 ", "J003", ""] {
+        assert!(read(&lab, invalid).is_err());
+    }
+    assert_eq!(
+        read(&lab, "J001")?,
+        json!({
+            "window":"window", "seq":2, "open":true, "job_id":"J001", "control_version":1,
+            "phase":"Queued", "mode":"B", "author":null, "pause_pending":false,
+            "accepted_steps":0, "total_steps":1, "tokens":0, "result_available":false, "receipt":null
+        })
+    );
+    let run = lab.claim();
+    let active = read(&lab, "J001")?;
+    assert_eq!(active["author"], "CodeBuddy");
+    assert_eq!(active["control_version"], 2);
+    assert!(!active.to_string().contains("private"));
+    assert!(!active.to_string().contains("J002"));
+    assert_eq!(read(&lab, "J002")?["author"], Value::Null);
+    lab.verify();
+    let pending = read(&lab, "J001")?;
+    assert_eq!(pending["phase"], "Verifying");
+    assert_eq!(pending["result_available"], false);
+    assert_eq!(pending["receipt"], Value::Null);
+    lab.done(false);
+    let before = (view(&lab), lab.s.db.total_changes());
+    let delivered = read(&lab, "J001")?;
+    assert_eq!(delivered["result_available"], true);
+    assert_eq!(delivered["receipt"], format!("OK-{run}"));
+    assert_eq!(delivered["author"], Value::Null);
+    assert_eq!(read(&lab, "J001")?, delivered);
+    assert_eq!(before, (view(&lab), lab.s.db.total_changes()));
+    for (id, receipt) in [
+        ("J001", Value::Null),
+        ("J001", json!("OK-other")),
+        ("J002", json!("OK-early")),
+    ] {
+        let mut invalid = view(&lab);
+        invalid["book"]["jobs"][id]["receipt"] = receipt;
+        assert!(task_status(invalid, "window", id).is_err());
+    }
+
+    let run = lab.claim();
+    assert_eq!(read(&lab, "J002")?["author"], "Codex");
+    lab.cmd("cancel", ctrl("J002", 2, "cancel"));
+    assert_eq!(read(&lab, "J002")?["result_available"], false);
+    let mut blocked = lab.s.book.clone();
+    blocked.recovered(&run, false, 0)?;
+    let isolated = task_status(
+        json!({"window":"window","book":blocked,"open":false}),
+        "window",
+        "J002",
+    )?;
+    assert_eq!(isolated["phase"], "Blocked");
+    assert_eq!(isolated["result_available"], false);
+    let late = json!({"run":run,"status":"pass","tokens":7});
+    let mut next = lab.s.book.clone();
+    finish_in(&mut next, &late, lab._dir.path())?;
+    lab.s.commit("finish", late, next)?;
+    let cancelled = read(&lab, "J002")?;
+    assert_eq!(cancelled["phase"], "Cancelled");
+    assert_eq!(cancelled["result_available"], true);
+    assert_eq!(cancelled["tokens"], 7);
+    assert_eq!(cancelled["receipt"], Value::Null);
+    Ok(())
+}

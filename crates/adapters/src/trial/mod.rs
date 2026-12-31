@@ -18,8 +18,21 @@ use superloop_contracts::trial::{Binding, Report};
 use superloop_core::{Command, Effect, Fact, Input, Kind, Mode, Phase, State, decide};
 
 pub(crate) use host::reconcile::reconcile;
-pub(crate) const B_EDITOR: &str = "extensions/pilot/editor.py";
-pub(crate) const B_SCOPE: &str = "extensions/pilot/scope_actor.py";
+const B_EDITOR: &str = "extensions/pilot/editor.py";
+const B_SCOPE: &str = "extensions/pilot/scope_actor.py";
+const B_DISPATCH: &str = "extensions/pilot/scoped/dispatch.py";
+const B_ENQUEUE: &str = "extensions/pilot/scoped/enqueue.mjs";
+const B_BRIDGE: &str = "extensions/pilot/scoped/bridge.mjs";
+pub(crate) const B_SERVICE: &str = "releases/0.3.4/vendor/bridge/mcp-server/dist/src/service.js";
+pub(crate) const B_PILOT_TOOLS: &[&str] = &[
+    "extensions/pilot/delegate.py",
+    "extensions/pilot/author.py",
+    B_SCOPE,
+    B_EDITOR,
+    B_DISPATCH,
+    B_ENQUEUE,
+    B_BRIDGE,
+];
 const A_DIRECT: &str = "extensions/pilot/direct.py";
 
 fn digest(bytes: &[u8]) -> String {

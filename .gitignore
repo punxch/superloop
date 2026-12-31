@@ -47,3 +47,5 @@ node_modules/
 /.codex/
 /.agents/
 /.aws/
+
+/ui/tray/target/

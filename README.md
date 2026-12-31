@@ -2,7 +2,9 @@
 
 Superloop 在本机调度 AI 开发任务。监督器把请求写入 SQLite 队列，限制可写文件和用量，独立验收候选副本，交付补丁和报告。
 
-**默认安装为 [`v0.3.27+4.3`](design/27-pilot-release.md)，已就绪，未启动派单。** 仅限五类登记临时工程和已有内置样本。0.3.27 保留作只读回退，`v0.3.27+3` 保留作历史对照。原 +4 不采用。手动启动，一次执行一个步骤。继续暂停上下文压缩，跳过 WorkBuddy 桌面直连，不开放真实工程。
+**默认安装为 [`v0.3.27+4.4`](design/27-pilot-release.md)，已就绪，未启动派单。** 仅限五类登记临时工程和已有内置样本。0.3.27 保留作只读回退，`v0.3.27+3` 保留作历史对照。原 +4 不采用。手动启动，一次执行一个步骤。继续暂停上下文压缩，跳过 WorkBuddy 桌面直连，不开放真实工程。
+
+[macOS 菜单栏](ui/tray/)使用长桥 GPUI Kit。手动打开 `releases/0.3.27+4.4/Superloop.app`，点击菜单栏图标可查看执行位、任务队列和 Agent 流程。无任务时展示 A、B 流程预览。应用只读状态，不启动服务或派单。旧版 +4.3 保留，回退条件见[停机切换记录](design/27-pilot-release.md)。
 
 [两时段配对验收](design/13-pilot-paired.md)中，+4.1 首试交付 10/10，两个正常窗口均可恢复回退。+3 的 Web B 无改动，原双侧验收未通过。[离线复核](design/14-pilot-quarantine.md)保留了 +4.1 原包隔离后无法恢复的记录。+4.2 可在核对异常关闭证据后恢复同一窗口并退至首版只读查询，隔离继续有效。试用限独立安装和可丢弃的工程副本，隔离后停止派发并保留现场。
 
@@ -72,7 +74,7 @@ git hook run pre-commit
 ```sh
 export SUPERLOOP_VOLUME='示例卷'
 pilot_root=$(python3.14 -IBS packaging/package.py)
-(cd "$pilot_root" && ./releases/0.3.27+4.3/superloop pilot doctor)
+(cd "$pilot_root" && ./releases/0.3.27+4.4/superloop pilot doctor)
 ```
 
 试用程序核对安装路径、文件摘要、指定外置卷的挂载位置和本机工具路径。A 依赖 Codex CLI。B 还需要支持 `--system-prompt` 的 CodeBuddy CLI、Node、Bridge 和 Agent Rack。登录凭据、第三方工具和旧版安装均由本机提供。新解包目录缺少 B 的桥接依赖时，诊断会列出缺项。**实际派单会消耗模型额度。** 激活、派单、取件和回退见[操作指南](packaging/GUIDE.md)。
@@ -82,7 +84,7 @@ pilot_root=$(python3.14 -IBS packaging/package.py)
 | 模式 | 开发与复核 |
 |---|---|
 | A | 只读 Codex 生成内容，独立写入程序凭一次授权落盘，另一个只读会话复核差异和公开测试。 |
-| B | Codex 主控通过 Bridge 委派 CodeBuddy 在受限副本写入，再复核实际差异和公开测试。 |
+| B | Codex 异步派发一次性票号。CodeBuddy 受限编辑后，经宿主核对唤醒全新 Codex 会话，只读复核差异和公开测试。 |
 
 监督器确认写入者退出并封存候选。只有独立验收通过且交付证据齐全，队列才签发成功回执。
 

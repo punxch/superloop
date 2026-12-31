@@ -128,6 +128,11 @@ fn reopen(spec: &Value, send: mpsc::Sender<Value>) -> Result<Lab> {
                 if let Some(t) = event["result"]["thread"].as_str() {
                     ensure!(threads.insert(t.to_owned()));
                 }
+                if event["action"] == "delegate"
+                    && tools.contains_key(root.join(B_ENQUEUE).as_path())
+                {
+                    ensure!(threads.insert(host::review_thread(&event["result"])?.to_owned()));
+                }
                 if event["action"] == "seal" {
                     ensure!(event["result"]["diff_ref"] == hash(path.join("diff.patch"))?);
                 }

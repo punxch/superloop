@@ -21,17 +21,31 @@ def stages(lead):
     records = lead["leader_stages"]
     require(records and set(usage) == set(KEYS), "missing stage usage")
     at = lead["started_ns"] - 1_000_000
-    labels = []
     for row in records:
         require(set(row) == {*KEYS, "at_ns", "stage"}
                 and all(type(row[k]) is int and row[k] >= 0 for k in KEYS)
                 and row["cached_input_tokens"] <= row["input_tokens"]
                 and at <= row["at_ns"] <= lead["ended_ns"], "invalid stage")
-        labels.extend(row["stage"].split("+"))
         at = row["at_ns"]
-    require([label for label in labels if label not in ("discovery", "other")]
-            == ["delegate", "diff", "public", "final"], "stage order")
-    require({k: sum(row[k] for row in records) for k in KEYS} == usage, "stage total")
+
+    def actions(rows):
+        return [label for row in rows for label in row["stage"].split("+")
+                if label not in ("discovery", "other")]
+
+    def total(rows):
+        return {k: sum(row[k] for row in rows) for k in KEYS}
+
+    if {"dispatch", "review", "dispatch_stage_count"} & lead.keys():
+        split = lead.get("dispatch_stage_count")
+        require(type(split) is int and 0 < split < len(records), "missing dispatch boundary")
+        sent, review = records[:split], records[split:]
+        require(actions(sent) in (["delegate"], ["delegate", "final"])
+                and actions(review) == ["diff", "public", "final"], "stage order")
+        require(total(sent) == lead.get("dispatch", {}).get("usage")
+                and total(review) == lead.get("review", {}).get("usage"), "turn total")
+    else:
+        require(actions(records) == ["delegate", "diff", "public", "final"], "stage order")
+    require(total(records) == usage, "stage total")
     return records
 
 

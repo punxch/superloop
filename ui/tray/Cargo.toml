@@ -1,0 +1,24 @@
+[package]
+name = "superloop-tray"
+version = "0.3.27+4.4"
+edition = "2024"
+publish = false
+
+# Keep the CLI and its offline release independent of the macOS graphics stack.
+[workspace]
+resolver = "3"
+
+[dependencies]
+gpui-kit = { version = "=1.2.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSImage", "NSButton", "NSControl", "NSView"] }
+objc2-foundation = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+async-channel = "2"
+
+[profile.release]
+opt-level = 1
+debug = false
+strip = "debuginfo"

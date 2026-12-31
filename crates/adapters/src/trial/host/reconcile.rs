@@ -177,16 +177,22 @@ pub(crate) fn reconcile(run: &str) -> Result<Value> {
         .context("缺少委派记录")?;
     ensure!(call.get("actual") == Some(&json!(actual)));
     let mut tools = BTreeMap::new();
-    for tool in [
+    let scoped = rows
+        .iter()
+        .any(|r| r["tool"] == B_DISPATCH || r["tool"] == B_BRIDGE || r["tool"] == B_ENQUEUE);
+    let mut required = vec![
         "extensions/phase3-24c/buddy.py",
         "extensions/phase3-24c/grant.py",
         "extensions/pilot/author.py",
-        B_EDITOR,
-    ] {
+    ];
+    if scoped || rows.iter().any(|r| r["tool"] == B_EDITOR) {
+        required.push(B_EDITOR);
+    }
+    if scoped {
+        required.extend([B_DISPATCH, B_ENQUEUE, B_BRIDGE]);
+    }
+    for tool in required {
         let item = rows.iter().find(|r| r["tool"] == tool);
-        if item.is_none() && tool == B_EDITOR {
-            continue;
-        }
         let sha = item.context("缺少工具登记")?["sha256"]
             .as_str()
             .context("无工具摘要")?;

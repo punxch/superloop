@@ -1,0 +1,253 @@
+import asyncio
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import tomllib
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+PILOT = Path(__file__).resolve().parents[2] / "extensions/pilot"
+sys.path.insert(0, str(PILOT / "scoped"))
+import dispatch
+
+
+class Dispatch(unittest.TestCase):
+    def setUp(self):
+        self.run = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.temp = self.run / "rack"
+        self.temp.mkdir()
+
+    def test_rack_selects_only_the_bound_bridge_and_worker(self):
+        rack = dispatch.rack
+        self.assertIs(dispatch.author.rack, rack)
+
+        def prepare():
+            permit = dict(call_id="call", operation_id="op", epoch=1)
+            _, label = rack.setup(self.run, self.temp, permit)
+            self.assertIs(rack.delegate, dispatch.dispatch)
+            spec = self.temp / "task.json"
+            self.assertEqual(json.loads(spec.read_text())["task_label"], label)
+            config = tomllib.loads((self.temp / "leader/.codex/config.toml").read_text())
+            self.assertNotIn("mcp_servers", config)
+            sender = tomllib.loads((self.temp / "sender/.codex/config.toml").read_text())
+            self.assertEqual(config["project_doc_max_bytes"], 0)
+            self.assertEqual(sender["project_doc_max_bytes"], 0)
+            self.assertEqual(sender["permissions"]["public"]["filesystem"],
+                             {":minimal": "read", str(self.temp / "empty"): "read"})
+            self.assertFalse(sender["permissions"]["public"]["network"]["enabled"])
+            self.assertFalse(sender["features"]["shell_tool"])
+            self.assertFalse(sender["features"]["unified_exec"])
+            self.assertNotIn(str(self.run / "repo"), str(sender))
+            binding = rack.load(self.temp / "binding.json")
+            server = sender["mcp_servers"]["workbuddy_bridge"]
+            self.assertEqual(server["enabled_tools"], ["workbuddy_execute"])
+            self.assertEqual(server["args"], [str(PILOT / "scoped/enqueue.mjs"),
+                                              str(self.temp / "accepted.json"), binding["ticket"]])
+            self.assertNotIn("env", server)
+            self.assertEqual(binding["editor"]["WORKBUDDY_ALLOWED_ROOTS"], str(self.run / "repo"))
+            self.assertNotIn("WORKBUDDY_TASK_DB_PATH", binding["editor"])
+            self.assertNotIn("WORKBUDDY_APPROVAL_KEY_PATH", binding["editor"])
+            self.assertNotIn("WORKBUDDY", str(binding["review"]))
+            prompt = rack.load(self.temp / "input.json")["task"]
+            self.assertIn(binding["ticket"], prompt)
+            self.assertNotIn(label, prompt)
+            self.assertNotIn("units.py", prompt)
+            self.assertIn(str(dispatch.HERE), (self.temp / "bin/codebuddy").read_text())
+            self.assertIn(str(dispatch.HERE), (self.temp / "bin/codex").read_text())
+
+        with (patch.object(sys, "argv", ["dispatch.py", str(self.run), "delegate"]),
+              patch.object(dispatch.delegate.variant, "load_step", return_value=SimpleNamespace(trial=False, limit=12)),
+              patch.multiple(rack.codex, AUTH=self.temp / "unused", probe=lambda *_: {"exit": 0}),
+              patch.multiple(rack, main=prepare, setup=rack.setup, delegate=rack.delegate, wrapper=rack.wrapper),
+              patch.object(dispatch.rack, "leader", rack.leader)):
+            dispatch.main()
+
+    def test_worker_removes_write_after_vendor_argument_validation(self):
+        args = ["--print", "--output-format", "json", "--permission-mode", "acceptEdits",
+                "--tools", "Read,Write,Edit", "--max-turns", "10", "--no-session-persistence",
+                "--setting-sources", "user", "--strict-mcp-config", "--model", dispatch.buddy.MODEL, "task"]
+        dispatch.buddy.validate_args(args)
+        with patch.object(dispatch.author, "supervise") as supervise:
+            grant = SimpleNamespace(permit={})
+            dispatch.write(grant, "env", args, {})
+            forwarded = supervise.call_args.args[2]
+            self.assertEqual(forwarded[5:7], ["--tools", "Read,Edit"])
+            self.assertEqual(forwarded[-1], "task")
+            self.assertEqual(args[6], "Read,Write,Edit")
+            args[6] = "Shell"
+            with self.assertRaises(dispatch.buddy.Rejected):
+                dispatch.write(grant, "env", args, {})
+            supervise.assert_called_once()
+
+    def test_text_success_requires_the_same_private_invocation(self):
+        result = dict(thread="dispatch", bridge=dict(invocation_id="first"))
+        wake = dict(parent="dispatch", invocation_id="first")
+        marker = self.temp / "wake.json"
+        with patch.object(dispatch.delegate, "delegate_rack", return_value=result):
+            for invalid in [dict(invocation_id="other"), dict(parent="other"), dict(extra=True)]:
+                marker.write_text(json.dumps(wake | invalid))
+                with self.assertRaises(dispatch.rack.Rejected):
+                    dispatch.dispatch(self.run, self.temp)
+            marker.write_text(json.dumps(wake))
+            self.assertEqual(dispatch.dispatch(self.run, self.temp)["thread"], "dispatch")
+
+
+class Completion(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.run = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.temp = self.run / "rack"
+        self.temp.mkdir()
+        self.vault = self.run / "vault"
+        self.repo = self.run / "repo"
+        self.vault.mkdir()
+        self.repo.mkdir()
+        self.label = "sl324-" + self.run.name.lower()
+        self.refs = dict(epoch=1, call_id="c", operation_id="op", permit_ref="permit")
+        self.grant = SimpleNamespace(run=self.run, vault=self.vault, repo=self.repo, refs=self.refs,
+            diff=lambda: b"diff --git a/units.py b/units.py\n",
+            permit=dict(mode="B", job_id=self.run.name, baseline_ref="original"))
+        self.grant.check = self.check
+        self.binding = dict(**self.refs, sender={"HOME": "sender"}, editor={"HOME": "private"},
+            review={"HOME": "review"}, ticket="opaque", label=self.label)
+        dispatch.rack.put(self.temp / "binding.json", self.binding)
+        self.accepted = dict(task_id="opaque", status="accepted")
+        self.actor = self.enterContext(patch.object(dispatch.buddy, "Grant", return_value=self.grant))
+        self.enterContext(patch.object(dispatch.buddy, "group_gone"))
+        self.enterContext(patch.object(dispatch.delegate.variant, "load_step", return_value=SimpleNamespace(limit=9)))
+        self.enterContext(patch.object(dispatch.codex, "audit_commands", return_value=[]))
+        self.enterContext(patch.object(dispatch, "turn", side_effect=self.turn))
+        self.enterContext(patch.object(dispatch, "edit", side_effect=self.edit))
+        self.calls = []
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.fault = None
+
+    def check(self, baseline=True):
+        if (self.vault / "cancel").exists():
+            raise dispatch.buddy.Rejected("revoked")
+        return b"candidate", None, SimpleNamespace(st_mtime_ns=101, st_ctime_ns=102)
+
+    def turn(self, cwd, env, prompt, *, review):
+        self.calls.append((env["HOME"], prompt))
+        if review:
+            self.assertEqual(cwd, self.repo)
+            self.assertTrue((self.temp / "wake.json").is_file())
+            for text in ("opaque", "private", self.label, "first-thread", "workbuddy_execute", "author-text"):
+                self.assertNotIn(text, prompt)
+        else:
+            self.assertEqual(cwd, self.temp / "empty")
+            dispatch.rack.put(self.temp / "accepted.json", self.accepted)
+        return dict(thread="review-thread" if review else "first-thread", model="m",
+                    usage=dict(input_tokens=6 if review else 4, output_tokens=1, cached_input_tokens=2)), []
+
+    async def edit(self, temp, env):
+        self.assertEqual(env, self.binding["editor"])
+        self.assertTrue((temp / "claimed.json").exists())
+        self.started.set()
+        await self.release.wait()
+        if self.fault == "failure":
+            return 1
+        if self.fault == "wrong_parent":
+            (temp / "claimed.json").write_text('{"thread":"other"}')
+        (self.vault / "used").write_text("permit")
+        audit = dict(task_label=self.label, invocation_id="unique", operation="execute", outcome="completed",
+                     cwd=str(self.repo), changed_files=1)
+        dispatch.rack.put(temp / "bridge.jsonl", audit)
+        dispatch.rack.put(temp / "outcome.json", dict(task_label=self.label,
+            invocation_id="other" if self.fault == "wrong_call" else "unique"))
+        writer = dict(**self.refs, pgid=1, writer_verified=True, writer_closed=True,
+                      candidate_mtime_ns=101, candidate_ctime_ns=102,
+                      candidate_ref=dispatch.buddy.digest(b"candidate"), exit=0,
+                      usage=dict(input_tokens=7, output_tokens=3), summary="author-text")
+        if self.fault == "wrong_epoch":
+            writer["epoch"] += 1
+        if self.fault == "drift":
+            writer["candidate_ctime_ns"] += 1
+        if self.fault == "exhausted":
+            writer["usage"]["input_tokens"] = 200000
+        dispatch.rack.put(self.vault / "written.json", writer)
+        return 0
+
+    async def test_exit_wakes_one_fresh_review_without_polling(self):
+        parent = asyncio.create_task(dispatch.cycle(self.run, self.temp, "private"))
+        await asyncio.wait_for(self.started.wait(), 2)
+        self.assertFalse(parent.done())
+        self.assertEqual(self.calls, [("sender", "private")])
+        self.release.set()
+        await asyncio.wait_for(parent, 2)
+        self.assertEqual([home for home, _ in self.calls], ["sender", "review"])
+        result = dispatch.rack.load(self.temp / "leader.json")
+        self.assertEqual(result["usage"], dict(input_tokens=10, output_tokens=2, cached_input_tokens=4))
+        self.assertLessEqual(result["started_ns"], result["wake_ns"])
+        self.assertLessEqual(result["wake_ns"], result["ended_ns"])
+
+    async def rejected(self, fault):
+        self.fault = fault
+        self.release.set()
+        with self.assertRaises((dispatch.buddy.Rejected, dispatch.rack.Rejected, FileExistsError)):
+            await dispatch.cycle(self.run, self.temp, "private")
+        self.assertEqual(self.calls, [("sender", "private")])
+        self.assertFalse((self.temp / "leader.json").exists())
+
+    async def test_cancel_during_edit_disposes_late_completion(self):
+        parent = asyncio.create_task(dispatch.cycle(self.run, self.temp, "private"))
+        await asyncio.wait_for(self.started.wait(), 2)
+        (self.vault / "cancel").touch()
+        self.release.set()
+        with self.assertRaises(dispatch.buddy.Rejected):
+            await parent
+        self.assertEqual(len(self.calls), 1)
+        self.assertFalse((self.temp / "wake.json").exists())
+
+    async def test_cancel_project_during_component_suppresses_wake(self):
+        project = Path(self.enterContext(TemporaryDirectory(dir=self.run.parent))).resolve()
+        vault = project / "vault"
+        vault.mkdir()
+        info = vault.stat()
+        self.grant.permit["project"] = dict(run=project.name, dev=info.st_dev, ino=info.st_ino)
+        parent = asyncio.create_task(dispatch.cycle(self.run, self.temp, "private"))
+        await asyncio.wait_for(self.started.wait(), 2)
+        (vault / "cancel").touch()
+        self.release.set()
+        with self.assertRaises(dispatch.buddy.Rejected):
+            await parent
+        self.assertEqual(len(self.calls), 1)
+        self.assertFalse((self.temp / "wake.json").exists())
+
+    async def test_replaced_parent_claim(self):
+        await self.rejected("wrong_parent")
+
+    async def test_candidate_metadata_changed(self):
+        await self.rejected("drift")
+
+    async def test_wrong_ticket_never_launches_an_editor(self):
+        self.accepted["task_id"] = "other"
+        await self.rejected(None)
+        self.assertFalse(self.started.is_set())
+
+    async def test_duplicate_wake_never_starts_a_second_review(self):
+        (self.temp / "wake.json").touch()
+        await self.rejected(None)
+
+    async def test_consumed_attempt_never_restarts_the_dispatcher(self):
+        (self.vault / "used").touch()
+        with self.assertRaises(dispatch.rack.Rejected):
+            await dispatch.cycle(self.run, self.temp, "private")
+        self.assertEqual(self.calls, [])
+        self.assertFalse(self.started.is_set())
+
+    async def test_no_wake_after_failure(self):
+        (self.repo / "units.py").write_text("changed")
+        await self.rejected("failure")
+        self.assertEqual(dispatch.rack.load(self.temp / "usage.json")["thread"], "first-thread")
+
+    async def test_wrong_call(self):
+        await self.rejected("wrong_call")
+
+    async def test_stale_epoch(self):
+        await self.rejected("wrong_epoch")
+
+    async def test_exhausted_budget(self):
+        await self.rejected("exhausted")

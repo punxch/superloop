@@ -70,17 +70,14 @@ pub(crate) fn ready(book: &Book) -> Ready {
         && [
             "/opt/homebrew/bin/node",
             "/opt/homebrew/bin/codebuddy",
-            "extensions/phase3-24d/delegate.py",
-            "extensions/pilot/delegate.py",
-            "extensions/pilot/author.py",
-            crate::trial::B_SCOPE,
-            crate::trial::B_EDITOR,
-            "extensions/pilot/bridge.mjs",
+            crate::trial::B_SERVICE,
             "extensions/phase3-24c/buddy.py",
-            "releases/0.3.4/vendor/bridge/mcp-server/dist/src/server.js",
+            "extensions/phase3-24c/delegate.py",
+            "extensions/phase3-24c/relay.mjs",
             "releases/0.3.4/vendor/rack/bin/agent-rack.js",
         ]
         .iter()
+        .chain(crate::trial::B_PILOT_TOOLS)
         .all(|f| Path::new(f).is_file());
     Ready {
         a,
@@ -309,7 +306,25 @@ pub(crate) fn finish_in(book: &mut Book, v: &Value, runs: &Path) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     book.finish(proof, checks, tokens, status == "retry")
 }
-type Worker = thread::JoinHandle<Result<Value>>;
+struct Worker {
+    handle: thread::JoinHandle<Result<Value>>,
+    events: mpsc::Receiver<Value>,
+}
+
+impl Worker {
+    fn start(run: impl FnOnce(mpsc::Sender<Value>) -> Result<Value> + Send + 'static) -> Self {
+        let (tx, events) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            // Keep a sender through the entire attempt, even if a component
+            // drops its progress channel early. A panic also closes the stream.
+            let result = run(tx.clone());
+            drop(tx);
+            result
+        });
+        Self { handle, events }
+    }
+}
+
 fn drive(store: &mut Store, dir: &Path, mut inbox: Inbox) -> Result<()> {
     let pilot = inbox.pilot;
     let volume;
@@ -346,8 +361,8 @@ fn drive(store: &mut Store, dir: &Path, mut inbox: Inbox) -> Result<()> {
         Some(_) => pilot::publish(s, dir, open),
         None => publish(s, dir, open),
     };
-    let (send, recv) = mpsc::channel::<Value>();
     let mut worker: Option<Worker> = None;
+    let mut pending: Option<Result<Value, mpsc::RecvTimeoutError>> = None;
     let start = Instant::now();
     let parent = rustix::process::getppid();
     if pilot.is_some() {
@@ -400,8 +415,10 @@ fn drive(store: &mut Store, dir: &Path, mut inbox: Inbox) -> Result<()> {
                 File::create_new(vault.join("cancel"))?.sync_all()?;
             }
         }
-        let done = worker.as_ref().is_some_and(|h| h.is_finished());
-        for event in recv.try_iter() {
+        // Scan controls first, even when a completion woke the supervisor.
+        let event = pending.take();
+        let done = matches!(event, Some(Err(mpsc::RecvTimeoutError::Disconnected)));
+        if let Some(Ok(event)) = event {
             let mut next = store.book.clone();
             let phase = serde_json::from_value(event["phase"].clone())?;
             let refs = if phase == Phase::Verifying {
@@ -428,6 +445,7 @@ fn drive(store: &mut Store, dir: &Path, mut inbox: Inbox) -> Result<()> {
             let result = worker
                 .take()
                 .unwrap()
+                .handle
                 .join()
                 .map_err(|_| anyhow::anyhow!("执行线程异常"))
                 .and_then(|r| r)
@@ -475,9 +493,8 @@ fn drive(store: &mut Store, dir: &Path, mut inbox: Inbox) -> Result<()> {
                 publish_card(store, true)?;
                 if let Some(f) = flight {
                     let spec = json!({"job":f.job,"step":f.step,"attempt":f.attempt,"mode":f.mode,"run":f.run,"limit":f.spec.limit,"delay":f.spec.delay,"challenge":f.spec.challenge,"text":store.book.jobs[&f.job].order.text});
-                    let tx = send.clone();
                     eprintln!("start {}", f.run);
-                    worker = Some(thread::spawn(move || {
+                    worker = Some(Worker::start(move |tx| {
                         if pilot.is_some()
                             && let Some(alias) = spec["text"]
                                 .as_str()
@@ -491,7 +508,14 @@ fn drive(store: &mut Store, dir: &Path, mut inbox: Inbox) -> Result<()> {
                 }
             }
         }
-        thread::sleep(Duration::from_millis(120));
+        // Only filesystem controls need a timer. Progress and the last sender
+        // dropping wake us immediately, in order, on this attempt's own channel.
+        let interval = Duration::from_millis(120);
+        if let Some(w) = &worker {
+            pending = Some(w.events.recv_timeout(interval));
+        } else {
+            thread::sleep(interval);
+        }
     }
     failure.map_or(Ok(()), Err)
 }

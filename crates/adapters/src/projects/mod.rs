@@ -101,8 +101,14 @@ fn author(
         let step = ix + 1;
         let run = format!("{job}-{name}-S{step}-T1");
         let (tx, _rx) = mpsc::channel();
-        let request = json!({"job":name,"mode":mode,"step":step,"attempt":1,"run":run,
+        let mut request = json!({"job":name,"mode":mode,"step":step,"attempt":1,"run":run,
     "limit":limit,"challenge":false,"delay":0,"text":format!("{name}/{file}")});
+        if let Some(q) = queue {
+            q.component(&run, step, p.limits.len());
+            if mode == Mode::B {
+                request["project_run"] = json!(q.run);
+            }
+        }
         let row = crate::trial::run_step(request, tx).with_context(|| pilot::FailedComponent {
             batch: job.into(),
             step,

@@ -36,3 +36,41 @@
 ## 桌面验收条件
 
 仍需 [#7](https://github.com/punxch/superloop/issues/7) 的实际进程及控制接口隔离通过，恢复桌面试验并单独获准调用次数、用量上限和收尾余量。在新桌面窗口用登记纯函数 A、B 各新派一笔，核对身份和交付全过程，再换会话主动查单并实际回读。按任务号查卡的测试工具未接入产品。主动通知不在本单范围。
+
+## 对照 T3Code 的委派与反馈
+
+以下改动已纳入 [+4.4 本机安装](27-pilot-release.md)。原桌面验收结论不变。试用入口仍限定 `pilot`，A 由 Codex 直接开发，B 由只读 Codex 主控委派 CodeBuddy 编辑临时副本。WorkBuddy 桌面不持有写入许可。
+
+对照本地 T3Code `af0b58ee88bd` 的应用委派路径。执行器原生子 Agent 另有投影和控制规则。
+
+| 环节 | T3Code | Superloop 试用源码 |
+|---|---|---|
+| 调用 | `delegate_task` 传任务，子线程不继承父对话。运行权限受父线程约束。 | 主控在空目录用一次性票号调用 `workbuddy_execute`。目录、提示、工具、额度由宿主固定。 |
+| 异步派发 | 绑定父线程、运行和节点，返回 `taskId`。异步模式采用 `completionWake: always`。 | 工具独占写入受理记录，立即返回 `accepted` 和票号。派发回合退出并通过审计后，宿主才启动作者。 |
+| 完成唤醒 | 按归属和投递状态唤醒父线程，已送达、已确认或已丢弃的结果不再投递。 | 作者退出唤醒本次 Rack 控制程序。仅在证据完整时取得一次复核权，用新会话复核。失败直接反馈给监督器。 |
+| 取消与恢复 | 取消后抑制唤醒，已归档父线程丢弃通知。 | 运行许可绑定步骤、尝试、代次和调用号。工程组件还核对所属工程目录身份和整单取消标记。证据不明时隔离，禁止自动重派或补唤醒。 |
+
+T3Code 对照点包括 `apps/server/src/mcp/OrchestratorMcpService.ts` 的 `delegateTask`、`readTask` 和 `cancelTask`，以及 `apps/server/src/orchestration-v2/Orchestrator.ts` 的 `planDelegatedCompletionDelivery` 和 `subagent_result` 归属检查。
+
+### 一次委派的边界
+
+1. [受理工具](../extensions/pilot/scoped/enqueue.mjs)只注册一个 MCP 方法，只接受本次票号。重连、并发或多余参数均不能产生第二次受理。票号只在本次尝试内有效。对外查单使用队列原受理答复中的任务号。
+2. [派发适配器](../extensions/pilot/scoped/dispatch.py)分开两个主控回合的工作目录、配置和会话。派发禁用 shell，复核没有委派工具。两者均禁用子 Agent、记忆读取和项目说明自动加载。只读策略限制文件访问，命令记录在回合结束后另行核对。
+3. [私有桥接](../extensions/pilot/scoped/bridge.mjs)在宿主异步启动的子进程内调用前台 Bridge 服务，只允许本次生成的授权程序。作者只启用 Read 和 Edit，写入范围限已有的 `units.py`。不启用 Bridge 后台任务库。进程退出触发检查，桥接只交出标签和调用号。
+4. 唯一调用、父任务、许可、写入者退出、候选文件身份与摘要、取消状态和已用额度全部相符后，宿主独占登记唤醒。复核只收到固定验收要求，独立读取实际差异并运行公开测试。派发对话、票号、作者文字和错误原文不传入复核。Rack 只接收核验后的固定确认。独立封存和验收仍由监督器负责。
+5. [监督器](../crates/adapters/src/desk/mod.rs)每次尝试使用独立进度通道。进度和通道关闭都会唤醒监督器。处理控制请求和末条进度、等待线程退出并完成结算后，才可派下一步。文件收件仍用定时检查，Rack 转发层仍按游标查询会话。单执行位始终保留。
+
+[主控用量核对](../crates/adapters/src/trial/host.rs)检查两个独立会话、受理与唤醒的先后关系和分项合计。B 每次委派增加一次 Codex 调用，两个回合与作者共用原 200,000 token 预留。启动前检查已用额度，完成后按实际总额核对。临时记录随本次 Rack 目录清理，成功证据归原监督账本。唤醒仅在本机当前尝试生效，不跨进程重启恢复对话，也不向桌面推送。
+
+### 单任务回读
+
+从源码构建后，使用 `./target/debug/superloop pilot status 窗口号 J001`，将示例参数换为原窗口和受理答复中的任务号。[查询实现](../crates/adapters/src/pilot/mod.rs)直接选取已发布快照中的任务，无须解析整窗 Markdown。返回的 `seq` 是窗口事件序号，控制请求使用 `control_version`。同名任务互不影响。只有 `phase` 为 `Succeeded` 且回执与末步凭证一致时才表示成功。`Cancelled` 和 `Stopped` 也有终态，但没有成功回执。`Blocked` 需要人工复核。
+
+这是本机受信 CLI 的输出过滤。窗口号和任务号只用于定位，无法证明调用者身份。原整窗查询保留，桌面身份隔离仍按 [#7](18-workbuddy-isolation.md) 单独验证。
+
+### 离线核对
+
+- [进程联调](../tests/pilot/offline_scoped.py)用真实 Rack、MCP 和 Bridge，两个模型 CLI 使用本地替身，检查一次受理、一次写入、退出后一次复核和分回合计量。运行命令为 `python3.14 -IBS tests/pilot/offline_scoped.py`。
+- [桥接测试](../tests/pilot/scoped_bridge.test.mjs)与[派发测试](../tests/pilot/test_scoped_dispatch.py)覆盖重复调用、重连、备用程序拒绝、错误调用号、代次失效、文件变化、额度耗尽以及组件和整单取消后的迟到结果。
+- [队列测试](../crates/adapters/src/desk/tests.rs)覆盖末条进度、线程异常、同名任务、验收中、成功、取消与隔离。新 CLI 对 20 个停机窗口的 166 笔历史交付各读取两次，A、B 各 83 笔。回执、状态和计量均吻合，队列、状态、控制记录和管理锁共 42 个文件的内容摘要及修改时间保持不变。
+- 离线核对期间未启动桌面或真实模型。真实模型对收窄后工具的遵循情况、调用耗时和实际用量仍待实测。

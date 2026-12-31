@@ -5,7 +5,9 @@ pub(super) const OLD: &str = "0.3.27";
 const OLD_SHA: &str = "677053a22d78fbb3040a76b5c97c0dce70e4c09ef5d1e458e38404735d4e6f4f";
 
 const BASELINE: &str = "0.3.27+4.2";
-const HISTORY: [(&str, &str); 6] = [
+const PREVIOUS: &str = "0.3.27+4.3";
+const PREVIOUS_SHA: &str = "0b7e286ace7a92958bf7c4b6297063d8f55e3c39419ba5117a7e6f8896e876f4";
+const HISTORY: [(&str, &str); 7] = [
     (
         "0.3.27+1",
         "ce989ad8fb93f23e1e9dfaee1321bc3394c9afe4632ffc1ccbf20deafc735721",
@@ -30,6 +32,7 @@ const HISTORY: [(&str, &str); 6] = [
         BASELINE,
         "833fbef08da7e15fc50033c9d97dfbd17d91387392d83a12b6fced22b0e15d50",
     ),
+    (PREVIOUS, PREVIOUS_SHA),
 ];
 
 // The original archives predate removal of private, absolute home paths.
@@ -58,6 +61,7 @@ fn verify_archive(version: &str) -> Result<()> {
         "0.3.27+4" => "e93e2e5982b6c219829c9cb4b648d2e07e4a56a340c9b33f65949c26618f2f79",
         "0.3.27+4.1" => "4f2a483dc55300a27c381b8a0f80d931f3a72c04bc48791182b78aa136e82abe",
         BASELINE => "63ffd726ff0198e92dc15ca80d324c13e619cd5e205556f7b18bef88d807fc15",
+        PREVIOUS => "4532917ae1023725574e3b70a95b8ed288130ececef8c4133d4b5de18b3fc5c0",
         _ => bail!("未知历史包"),
     };
     let archive = Path::new("releases").join(format!("superloop-{version}-macos-arm64.tar.gz"));
@@ -84,7 +88,7 @@ fn previous_build(version: &str, expected: &str) -> Result<()> {
         );
         relocated = true;
     }
-    if relocated || version == BASELINE {
+    if relocated || matches!(version, BASELINE | PREVIOUS) {
         verify_archive(version)?;
     }
     Ok(())
@@ -272,27 +276,30 @@ fn check(ctl: &Control, base: &Path, new_sha: &str, windows: &Value) -> Result<(
     Ok(())
 }
 
-// +4.2 may have been selected, then returned to the original read-only
+// An idle build may have been selected, then returned to the original read-only
 // release before opening its first window. It still writes a handover.
 // Accept only that exact idle state and the complete pre-upgrade inventory.
 fn check_idle_baseline(
     path: &Path,
+    version: &str,
     digest: &str,
     root: [u64; 2],
     windows: &Value,
     new_sha: &str,
 ) -> Result<()> {
     let mut earlier = windows.as_object().context("缺少窗口清单")?.clone();
-    earlier.retain(|_, item| item["manifest"] != new_sha);
+    earlier.retain(|_, item| {
+        item["manifest"] != new_sha && !(version == BASELINE && item["manifest"] == PREVIOUS_SHA)
+    });
     ensure!(
         earlier.values().all(|item| item["manifest"] != digest)
             && read(path)?
                 == json!({
-                    "control":{"version":BASELINE, "manifest":digest, "root":root,
+                    "control":{"version":version, "manifest":digest, "root":root,
                                "phase":"ready","owner":0,"window":null},
                     "windows":earlier
                 }),
-        "未开窗的 +4.2 交接记录不符"
+        "未开窗的历史交接记录不符 {version}"
     );
     Ok(())
 }
@@ -328,10 +335,7 @@ fn check_handover(
 }
 
 pub(super) fn select(target: &str) -> Result<Value> {
-    ensure!(
-        matches!(target, OLD | VERSION),
-        "只能在两个兼容试用版之间切换"
-    );
+    ensure!(matches!(target, OLD | VERSION | PREVIOUS), "目标版本不兼容");
     let base = home()?;
     let _admin = admin(&base)?;
     let _slot = lock(&Path::new(RUNS).join("slot"))?;
@@ -404,11 +408,11 @@ pub(super) fn select(target: &str) -> Result<Value> {
         {
             previous_build(version, digest)?;
             check_handover(&path, version, digest, current.root, &windows)?;
-        } else if version == BASELINE
-            && (path.try_exists()? || Path::new("releases").join(BASELINE).try_exists()?)
+        } else if matches!(version, BASELINE | PREVIOUS)
+            && (path.try_exists()? || Path::new("releases").join(version).try_exists()?)
         {
             previous_build(version, digest)?;
-            check_idle_baseline(&path, digest, current.root, &windows, &new_sha)?;
+            check_idle_baseline(&path, version, digest, current.root, &windows, &new_sha)?;
         } else {
             ensure!(!path.try_exists()?, "历史试用版窗口缺失 {version}");
         }
@@ -431,6 +435,34 @@ pub(super) fn select(target: &str) -> Result<Value> {
                 next.window = prior.window;
             }
         }
+    }
+    if target == PREVIOUS {
+        // Before either release has opened a window, there is no new history to
+        // park. Restore exactly the previous idle selection under both locks.
+        ensure!(
+            current.version == VERSION
+                && current.phase == Phase::Ready
+                && current.window.is_none()
+                && !record(VERSION).try_exists()?
+                && windows
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .all(|w| w["manifest"] != new_sha),
+            "当前版本已有运行记录，请按停机交接流程回退至首版查询"
+        );
+        let prior = record(PREVIOUS);
+        check_idle_baseline(
+            &prior,
+            PREVIOUS,
+            PREVIOUS_SHA,
+            current.root,
+            &windows,
+            &new_sha,
+        )?;
+        next.manifest = PREVIOUS_SHA.to_owned();
+        save(&path, &next)?;
+        return Ok(json!({"selected":next,"windows":windows,"changed":true}));
     }
     if current.version == target {
         return Ok(json!({"selected":current,"windows":windows,"changed":false}));
@@ -547,7 +579,7 @@ mod tests {
             "phase":"ready","owner":0,"window":null},
             "windows":{"first":{"manifest":"original","receipts":["one"]}}});
         let mut actual = entry["windows"].clone();
-        let verify = |w: &Value| check_idle_baseline(&path, "prior", root, w, "new");
+        let verify = |w: &Value| check_idle_baseline(&path, BASELINE, "prior", root, w, "new");
         assert!(verify(&actual).is_err());
         save(&path, &entry)?;
         verify(&actual)?;

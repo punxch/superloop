@@ -49,7 +49,12 @@ pub(super) fn inspect(leader: &Value, candidate: &str) -> Result<Vec<Fact>> {
 
 impl Lab {
     pub(super) fn delegation_tools(&mut self, start: Command) -> Result<()> {
-        let location = self.root.join(BRIDGE);
+        let bridge = if self.step.is_some() {
+            B_SERVICE
+        } else {
+            BRIDGE
+        };
+        let location = self.root.join(bridge);
         ensure!(!self.tools.contains_key(&location));
         self.compare(
             "D01.missing",
@@ -59,7 +64,7 @@ impl Lab {
             Effect::ReportMissing,
         )?;
         for tool in [
-            BRIDGE,
+            bridge,
             "/opt/homebrew/bin/node",
             "/opt/homebrew/bin/codebuddy",
             "extensions/phase3-24c/buddy.py",
@@ -70,12 +75,9 @@ impl Lab {
             self.register(tool)?;
         }
         if self.step.is_some() {
-            self.register("extensions/phase3-24d/delegate.py")?;
-            self.register("extensions/pilot/delegate.py")?;
-            self.register("extensions/pilot/author.py")?;
-            self.register(B_SCOPE)?;
-            self.register(B_EDITOR)?;
-            self.register("extensions/pilot/bridge.mjs")?;
+            for tool in B_PILOT_TOOLS {
+                self.register(tool)?;
+            }
         }
         let p = self.call("buddy", "probe", Value::Null)?;
         ensure!(

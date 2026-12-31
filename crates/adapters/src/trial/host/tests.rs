@@ -4,6 +4,68 @@ const NO_DIFF: &str = "CVhn7ZV9uai";
 const TIMEOUT: &str = "Cr6vL6CpWdN";
 
 #[test]
+fn wake_requires_separate_turns_ordered_after_author_exit_and_balanced_usage() {
+    let usage = |n| json!({"input_tokens":n,"output_tokens":1,"cached_input_tokens":0});
+    let mut data = json!({"thread":"parent","usage":{"input_tokens":9,"output_tokens":2,"cached_input_tokens":0},
+        "dispatch":{"thread":"parent","usage":usage(4)},"review":{"thread":"fresh","usage":usage(5)},
+        "started_ns":1,"claimed_ns":2,"writer":{"started_ns":4,"ended_ns":9},
+        "bridge":{"started_ns":3,"ended_ns":10},"wake_ns":11,"evidence":[{"started_ns":12}]});
+    assert_eq!(review_thread(&data).unwrap(), "fresh");
+    for (path, wrong) in [
+        ("/review/thread", json!("parent")),
+        ("/dispatch/thread", json!("other")),
+        ("/claimed_ns", json!(0)),
+        ("/claimed_ns", json!(5)),
+        ("/wake_ns", json!(9)),
+        ("/wake_ns", json!(13)),
+        ("/writer/ended_ns", json!(12)),
+        ("/review/usage/output_tokens", json!(2)),
+        ("/usage/input_tokens", json!(4)),
+    ] {
+        let before = data.pointer(path).unwrap().clone();
+        *data.pointer_mut(path).unwrap() = wrong;
+        assert!(review_thread(&data).is_err(), "{path}");
+        *data.pointer_mut(path).unwrap() = before;
+    }
+}
+
+#[test]
+fn project_delegate_binds_cancel_directory_before_issuing_permit() -> Result<()> {
+    for cancelled in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let parent = root.join("var/phase3-24c/parent/vault");
+        fs::create_dir_all(&parent)?;
+        if cancelled {
+            fs::write(parent.join("cancel"), "")?;
+        }
+        let step = step::Step::from_value(
+            json!({"run":"R1","job":"J1","step":1,"mode":Mode::B,"project_run":"parent",
+                   "limit":12,"attempt":1,"challenge":false,"delay":0,"text":"test"}),
+            std::sync::mpsc::channel().0,
+        )?;
+        let mut lab = Lab::setup(root.clone(), root.clone(), Some(step))?;
+        lab.state.phase = Phase::Running;
+        lab.state.mode = Some(Mode::B);
+        fs::create_dir(root.join("repo"))?;
+        fs::write(root.join("repo/units.py"), "source")?;
+        fs::write(root.join("repo/check.py"), "public")?;
+        let result = lab.permit(Mode::B);
+        if cancelled {
+            assert!(result.is_err());
+            assert!(!root.join("vault/permit.json").exists());
+        } else {
+            let meta = fs::metadata(parent)?;
+            assert_eq!(
+                result?["project"],
+                json!({"run":"parent","dev":meta.dev(),"ino":meta.ino()})
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn registered_b_requires_two_independent_in_scope_proposals_before_permit() -> Result<()> {
     let proposal = |thread: &str, file: &str| json!({"thread":thread,"files":[file]});
     let first = proposal("one", "units.py");
@@ -172,8 +234,8 @@ fn no_change(fault: Value) -> Result<Value> {
     if fault == "stale" {
         fs::write(root.join("vault/buddy-meter.json"), "old")?;
     }
-    fs::create_dir_all(root.join("extensions/pilot"))?;
-    let adapter = B_EDITOR;
+    let adapter = B_DISPATCH;
+    fs::create_dir_all(root.join(adapter).parent().unwrap())?;
     fs::write(
         root.join(adapter),
         r#"import hashlib, json, sys, time

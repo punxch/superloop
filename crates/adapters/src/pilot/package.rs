@@ -44,7 +44,7 @@ const REQUIRED: [&str; 5] = [
 const OPTIONAL: [&str; 5] = [
     "/opt/homebrew/bin/node",
     "/opt/homebrew/bin/codebuddy",
-    "releases/0.3.4/vendor/bridge/mcp-server/dist/src/server.js",
+    crate::trial::B_SERVICE,
     "releases/0.3.4/vendor/rack/bin/agent-rack.js",
     "var/phase3-6/session/worker/Library/Application Support/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info",
 ];

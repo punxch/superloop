@@ -21,10 +21,12 @@ const BASE: &str = "var/phase3-27";
 const RUNS: &str = "var/phase3-24c";
 pub const HELP: &str = "superloop pilot  3.27 本机试用，仅限内置临时工程
   doctor | version                     检查版本、环境和当前入口
-  activate 0.3.27+4.3 | start              选择已安装试用版，手动前台启动
-  switch 0.3.27+4.3|0.3.27               停机核账后切换，回到首版只开放查询
+  activate 0.3.27+4.4 | start              选择已安装试用版，手动前台启动
+  switch 0.3.27+4.4|0.3.27              停机核账后切换，回到首版只开放查询
+  switch 0.3.27+4.3                     两版都未开过窗口时恢复上一版
   project 窗口 请求号 工程 A|B          派发 pure|multi|database|web|modules，消耗模型额度
   card 窗口 | status [窗口]             查看中文任务卡或完整 JSON
+  status 窗口 任务号                    只读查询单项进度、控制版本和回执
   submit 窗口 请求号 A|B 限幅值         派发一次，消耗模型额度
   control 窗口 请求号 任务号 版本 pause|resume|cancel
   reconcile 组件编号                   只读核对已隔离组件的失败用量
@@ -147,7 +149,7 @@ fn home() -> Result<PathBuf> {
 }
 fn control(base: &Path) -> Result<Control> {
     let state: Control = serde_json::from_slice(
-        &raw(&base.join("control.json")).context("尚未激活，先运行 pilot activate 0.3.27+4.3")?,
+        &raw(&base.join("control.json")).context("尚未激活，先运行 pilot activate 0.3.27+4.4")?,
     )?;
     ensure!(
         state.version == VERSION && state.root == identity(base)?,
@@ -186,6 +188,69 @@ fn query(base: &Path, state: &Control, w: &str) -> Result<Value> {
     v["installation"] = json!(state.phase);
     Ok(v)
 }
+
+// Project one committed pilot snapshot. Do not parse the card, read the worker's
+// files or turn a status read into a queue command.
+pub(crate) fn task_status(mut snapshot: Value, w: &str, id: &str) -> Result<Value> {
+    use superloop_core::{Kind, Mode, Phase};
+    ensure!(snapshot["window"] == w, "任务卡窗口不符");
+    ensure!(
+        matches!(id.as_bytes(), [b'J', b'0'..=b'9', b'0'..=b'9', b'0'..=b'9']),
+        "任务号无效"
+    );
+    let open = snapshot["open"].as_bool().context("缺少入口状态")?;
+    let book: Book = serde_json::from_value(snapshot["book"].take())
+        .map_err(|_| anyhow::anyhow!("任务快照无效"))?;
+    let j = book.jobs.get(id).context("找不到任务")?;
+    let s = &j.state;
+    let flight = book.active.as_ref().filter(|f| f.job == id);
+    let working = matches!(
+        s.phase,
+        Phase::Running | Phase::Reviewing | Phase::Verifying | Phase::Cancelling
+    );
+    // Pilot orders have one queue step, including projects with several components.
+    let run = format!("{w}-{id}-S1-T1");
+    ensure!(
+        s.requests.get(id).is_some_and(|c| c.kind == Kind::Submit
+            && c.request.as_deref() == Some(id)
+            && c.mode == Some(j.order.mode))
+            && j.order.steps.len() == 1
+            && s.attempt == 1
+            && working == flight.is_some()
+            && flight.is_none_or(|f| f.mode == j.order.mode
+                && f.step == 1
+                && f.attempt == 1
+                && f.run == run),
+        "任务与派单不符"
+    );
+    ensure!(
+        s.success == (s.phase == Phase::Succeeded)
+            && s.success == j.receipt.is_some()
+            && s.accepted == u64::from(s.success)
+            && s.accepted == j.proofs.len() as u64,
+        "任务状态与凭证不符"
+    );
+    if let Some(receipt) = &j.receipt {
+        ensure!(
+            !s.cancelled
+                && j.proofs.last().is_some_and(|p| p.run == run)
+                && receipt == &format!("OK-{run}"),
+            "回执与任务不符"
+        );
+    }
+    let author = flight.map(|f| match f.mode {
+        Mode::A => "Codex",
+        Mode::B => "CodeBuddy",
+    });
+    Ok(json!({
+        "window":w, "seq":book.seq, "open":open, "job_id":id, "control_version":s.control,
+        "phase":s.phase, "mode":j.order.mode, "author":author, "pause_pending":s.pause && working && !s.cancelled,
+        "accepted_steps":s.accepted, "total_steps":j.order.steps.len(), "tokens":j.tokens,
+        "result_available":matches!(s.phase, Phase::Succeeded | Phase::Cancelled | Phase::Stopped),
+        "receipt":j.receipt,
+    }))
+}
+
 fn post(base: &Path, state: &Control, w: &str, id: &str, op: Value) -> Result<Value> {
     ensure!(identifier(id), "无效请求号");
     let dir = window(base, w)?;
@@ -432,6 +497,7 @@ fn manage(args: &[&str]) -> Result<Value> {
     let _gate = admin(&base)?;
     let mut state = control(&base)?;
     match args {
+        ["status", w, job] => task_status(query(&base, &state, w)?, w, job),
         ["status", w] => query(&base, &state, w),
         ["status"] => match &state.window {
             Some(w) => query(&base, &state, w),

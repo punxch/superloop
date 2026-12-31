@@ -37,6 +37,7 @@ def check_release():
 
 
 NEW = package.VERSION
+SCOPED = Path("extensions/pilot/scoped/dispatch.py")
 command = partial(historical.command, version=NEW)
 exercise = partial(historical.exercise, version=NEW)
 pilot = partial(historical.pilot, version=NEW)
@@ -99,8 +100,11 @@ def setup(writer=None, missing=False, *, project="pure", replay=None):
         for name in ("scope_actor.py", "editor.py"):
             key = Path("extensions/pilot") / name
             files[key] = (HERE / "offline_writer.py").read_bytes()
+        if str(SCOPED) in index["files"]:
+            files[SCOPED] = (HERE / "offline_writer.py").read_bytes()
     if writer == "B":
-        for path in ("releases/0.3.4/vendor/bridge/mcp-server/dist/src/server.js",
+        service = "service.js" if SCOPED in files else "server.js"
+        for path in ("releases/0.3.4/vendor/bridge/mcp-server/dist/src/" + service,
                      "releases/0.3.4/vendor/rack/bin/agent-rack.js",
                      "var/phase3-6/session/worker/Library/Application Support/"
                      "CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info"):
@@ -133,6 +137,8 @@ def writer_fault(root, mode, project="pure"):
             else:
                 for name in ("editor.py", "scope_actor.py"):
                     assert (root / "extensions/pilot" / name).read_bytes() == (HERE / "offline_writer.py").read_bytes()
+                if (root / SCOPED).exists():
+                    assert (root / SCOPED).read_bytes() == (HERE / "offline_writer.py").read_bytes()
             assert project in package.PROJECTS
             assert (root / "offline-first.json").exists() == (project == "multi")
             # Exactly one synthetic request, in the fixture installation only.

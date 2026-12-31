@@ -521,7 +521,7 @@ fn stage(lab: &Lab, vault: &Path, permit: &str) -> Result<Stage> {
         _ => return Ok(Stage::Unknown),
     }
     match (changed, error.error.as_str()) {
-        (true, "missing_command") => Ok(Stage::WrittenTimeout),
+        (true, "missing_command" | "editor_failed") => Ok(Stage::WrittenTimeout),
         (false, "no_diff") => Ok(Stage::WorkerTimeout),
         _ => Ok(Stage::Unknown),
     }

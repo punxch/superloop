@@ -61,6 +61,13 @@ impl std::fmt::Display for FailedComponent {
 }
 
 impl Queue<'_> {
+    pub(super) fn component(&self, child: &str, step: usize, total: usize) {
+        let _ = crate::pilot::save(
+            &self.root.join("flow.json"),
+            &json!({"run":self.run,"stage":"component","child":child,"step":step,"total":total}),
+        );
+    }
+
     pub(super) fn notify(&self, phase: Phase, refs: &Value) -> Result<()> {
         self.send.send(json!({
             "run":self.run, "phase":phase, "contract":refs["contract"], "candidate":refs["candidate"]

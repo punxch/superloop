@@ -72,6 +72,7 @@ pub(super) fn run(
         .env("HOME", "/var/empty")
         .env("LANG", "en_US.UTF-8");
     if script.ends_with("codex_actor.py")
+        || (script.ends_with(B_DISPATCH) && action == "delegate")
         || script.ends_with(B_SCOPE)
         || (script.ends_with(A_DIRECT)
             && matches!(action, "scope" | "author" | "review" | "rereview"))
@@ -122,6 +123,64 @@ pub(super) fn run(
     anyhow::bail!("无法确认 {action} 进程组退出")
 }
 
+// One reservation covers the two independent controller turns and the writer.
+// Validate their ordering and totals before settling the composite invocation.
+pub(super) fn review_thread(body: &Value) -> Result<&str> {
+    let first = &body["dispatch"];
+    let second = &body["review"];
+    let parent = first["thread"].as_str().context("缺少派发会话")?;
+    let thread = second["thread"].as_str().context("缺少复核会话")?;
+    ensure!(
+        !parent.is_empty() && !thread.is_empty() && parent == body["thread"] && parent != thread,
+        "复核与派发会话冲突"
+    );
+    let claimed = body["claimed_ns"].as_u64().context("缺少派发证据")?;
+    let bridge_start = body["bridge"]["started_ns"]
+        .as_u64()
+        .context("缺少桥接开始时间")?;
+    // Bridge timestamps are truncated to milliseconds.
+    ensure!(
+        body["started_ns"].as_u64().is_some_and(|n| n <= claimed)
+            && claimed / 1_000_000 <= bridge_start / 1_000_000
+            && body["writer"]["started_ns"]
+                .as_u64()
+                .is_some_and(|n| n >= claimed),
+        "委派越序"
+    );
+    let wake = body["wake_ns"].as_u64().context("缺少唤醒证据")?;
+    ensure!(
+        body["writer"]["ended_ns"]
+            .as_u64()
+            .is_some_and(|n| n <= wake)
+            && body["bridge"]["ended_ns"]
+                .as_u64()
+                .is_some_and(|n| n <= wake)
+            && body["evidence"][0]["started_ns"]
+                .as_u64()
+                .is_some_and(|n| wake <= n),
+        "复核唤醒越序"
+    );
+    for turn in [first, second] {
+        let usage = &turn["usage"];
+        let input = usage["input_tokens"].as_u64().context("缺少回合输入")?;
+        ensure!(
+            usage["cached_input_tokens"]
+                .as_u64()
+                .is_some_and(|n| n <= input)
+                && usage["output_tokens"].as_u64().is_some_and(|n| n > 0),
+            "回合计量无效"
+        );
+    }
+    for key in ["input_tokens", "output_tokens", "cached_input_tokens"] {
+        let count = |turn: &Value| turn["usage"][key].as_u64().context("缺少回合计量");
+        ensure!(
+            count(first)?.checked_add(count(second)?) == Some(count(body)?),
+            "主控用量不符"
+        );
+    }
+    Ok(thread)
+}
+
 impl Lab {
     pub(super) fn call(&mut self, script: &str, action: &str, request: Value) -> Result<Value> {
         self.invoke(&self.path.clone(), script, action, request)?
@@ -142,7 +201,8 @@ impl Lab {
             (true, "codex_actor") if self.state.mode == Some(Mode::A) && action != "probe" => {
                 self.root.join(A_DIRECT)
             }
-            (true, "buddy" | "delegate") => self.root.join(B_EDITOR),
+            (true, "buddy") => self.root.join(B_EDITOR),
+            (true, "delegate") => self.root.join(B_DISPATCH),
             (true, "codex_actor") if action == "scope" && self.state.mode == Some(Mode::B) => {
                 self.root.join(B_SCOPE)
             }
@@ -188,6 +248,24 @@ impl Lab {
             .then(|| failure::validate_fresh_permit(self).ok())
             .flatten();
         eprintln!("{} {script} {action}", call);
+        if self.step.is_some()
+            && matches!(
+                action,
+                "scope"
+                    | "author"
+                    | "write"
+                    | "delegate"
+                    | "review"
+                    | "rereview"
+                    | "seal"
+                    | "verify"
+            )
+        {
+            let _ = crate::pilot::save(
+                &self.path.join("flow.json"),
+                &json!({"run":self.job,"stage":action}),
+            );
+        }
         let (pid, code, stdout, stderr) = run(
             dir,
             &implementation,
@@ -230,6 +308,12 @@ impl Lab {
                 .context("用量溢出")?;
             ensure!(sum > 0);
             if action == "delegate" {
+                if self.step.is_some() {
+                    ensure!(
+                        self.threads.insert(review_thread(&body)?.into()),
+                        "复核会话重用"
+                    );
+                }
                 let worker = &body["writer"]["usage"];
                 let worker_count = worker["input_tokens"]
                     .as_u64()

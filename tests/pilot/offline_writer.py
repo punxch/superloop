@@ -54,7 +54,7 @@ with open("repo/units.py", "r+b") as f:
 
 if __name__ == "__main__":
     _, path, role = sys.argv
-    root = Path(__file__).resolve().parents[2]
+    root = Path(__file__).resolve().parents[3 if Path(__file__).parent.name == "scoped" else 2]
     run = Path(path)
     vault = run / "vault"
     assert run.parent == root / "var/phase3-24c" and (root / "offline-only").is_file()
