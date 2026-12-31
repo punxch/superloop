@@ -68,11 +68,14 @@ fn monitor(store: &Store, open: bool, activity: Option<&Recorder>) -> Value {
         let j = book.jobs.get(id)?;
         let run = format!("{}-{id}-S1-T1", store.window);
         let trace = activity.and_then(|a| {
+            // A sealed attempt may finish after restart without replaying
+            // the role timeline. Its queue receipt remains authoritative.
             a.snapshot(
                 &run,
                 j.order.mode == superloop_core::Mode::B,
                 active.is_some(),
             )
+            .filter(|trace| !j.state.success || !trace.events.is_empty())
         });
         Some(json!({"id":id,"mode":j.order.mode,"phase":j.state.phase,
             "activity":trace, "settled_tokens":(active.is_none() && j.tokens>0).then_some(j.tokens),
@@ -519,6 +522,44 @@ mod tests {
             &Ready::default(),
         )?;
         Ok((tmp, dir, store))
+    }
+
+    #[test]
+    fn recovered_receipt_omits_the_empty_activity_record() -> Result<()> {
+        let (_tmp, _dir, mut store) = sample_mode("B")?;
+        let f = store
+            .book
+            .claim(
+                "sample",
+                &Ready {
+                    b: true,
+                    ..Ready::default()
+                },
+            )
+            .context("缺少委派")?;
+        store.book.progress(&f.run, Phase::Reviewing, None)?;
+        store
+            .book
+            .progress(&f.run, Phase::Verifying, Some(("contract", "candidate")))?;
+        let empty = Recorder::new(&f.run);
+        empty.finish();
+        let proof = Proof {
+            run: f.run,
+            contract: "contract".into(),
+            candidate: "candidate".into(),
+            diff: "diff".into(),
+            evidence: "evidence".into(),
+        };
+        let checks = ["public", "private", "repeat", "unchanged"]
+            .into_iter()
+            .map(|name| (name.to_owned(), Verdict::Pass))
+            .collect();
+        store.book.finish(proof, checks, 31, false)?;
+        let expected: Value = serde_json::from_str(include_str!(
+            "../../../../tests/pilot/monitor-recovered-task.json"
+        ))?;
+        assert_eq!(monitor(&store, true, Some(&empty))["task"], expected);
+        Ok(())
     }
 
     #[test]

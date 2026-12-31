@@ -59,9 +59,16 @@ fn verify_files(lab: &Lab) -> Result<()> {
         ensure!(writer["permit_ref"] == permit && writer["writer_closed"] == true);
         gone(writer["pgid"].as_u64().context("缺少写入组")?)?;
         for name in ["sealed", "repo"] {
+            use delivery::Rejection::{CandidateChanged, WrongContract};
             ensure!(
-                Some(&hash(p.join(name).join("units.py"))?) == lab.state.candidate.as_ref()
-                    && hash(p.join(name).join("check.py"))? == lab.contract["public_ref"]
+                Some(&hash(p.join(name).join("units.py")).context(CandidateChanged)?)
+                    == lab.state.candidate.as_ref(),
+                CandidateChanged
+            );
+            ensure!(
+                hash(p.join(name).join("check.py")).context(WrongContract)?
+                    == lab.contract["public_ref"],
+                WrongContract
             );
         }
         ensure!(

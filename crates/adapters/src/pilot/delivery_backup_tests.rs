@@ -61,7 +61,7 @@ fn setup(path: &Path, run: &str) -> Result<(Connection, Binding)> {
 }
 
 fn evidence(path: &Path, db: &Connection, key: &Binding, success: bool) -> Result<()> {
-    write_evidence(path, db, key, success, |_| {})
+    write_evidence(path, db, key, success, false, |_| {})
 }
 
 fn write_evidence(
@@ -69,6 +69,7 @@ fn write_evidence(
     db: &Connection,
     key: &Binding,
     success: bool,
+    seal_only: bool,
     alter: fn(&mut [Value]),
 ) -> Result<()> {
     let run = &key.run;
@@ -80,7 +81,7 @@ fn write_evidence(
     let record = delivery::inspect(db)?.unwrap();
     let resumed = record.owner > key.epoch;
     let repair = record.rereview.is_some();
-    let answered = success || repair || record.snapshot.review == Some(false);
+    let answered = success || repair || seal_only || record.snapshot.review == Some(false);
     let actual = if resumed {
         Some(8)
     } else if answered {
@@ -116,7 +117,8 @@ fn write_evidence(
     if resumed {
         result["interrupted"] = json!(true);
     } else if answered {
-        result["review"] = json!({"accepted":success || repair,"material":material});
+        result["ack"] = json!(success || repair || seal_only);
+        result["review"] = json!({"accepted":result["ack"],"material":material});
     }
     observations.push(json!({"operation_id":key.operation,"call_id":key.call,
         "action":"delegate","adapter":"delegate","reserved":200000,"started_us":1,"ended_us":2,"pgid":2147483644,
@@ -126,7 +128,7 @@ fn write_evidence(
         "INSERT INTO calls VALUES(?1,?2,'delegate',200000,1,?3,?4,2)",
         rusqlite::params![key.operation, key.call, actual, exit],
     )?;
-    if resumed || repair {
+    if resumed || repair || seal_only {
         let seal = format!("{run}-op-4");
         let seal_call = format!("{run}-call-4");
         db.execute(
@@ -140,6 +142,8 @@ fn write_evidence(
             "result":{"candidate_ref":key.candidate_ref,"permit_ref":key.permit_ref,
                 "contract_ref":key.contract_ref,"revoked":true,"lock_released":true}}),
         );
+    }
+    if resumed || repair {
         let op = format!("{run}-op-5");
         let call = format!("{run}-call-5");
         material["operation_id"] = json!(op);
@@ -265,56 +269,100 @@ fn accepted(resume: bool) -> Result<()> {
 
 #[test]
 fn reclaimed_review_rejection_survives_isolated_window_restore() -> Result<()> {
-    rejected_after_recovery(false, None)
+    isolated_recovery(Recovery::Reclaim, None)
 }
 
 #[test]
 fn separate_rejection_preserves_the_original_unconfirmed_delivery() -> Result<()> {
-    rejected_after_recovery(true, None)
+    isolated_recovery(Recovery::Repair, None)
 }
 
 #[test]
 fn recovered_rejection_requires_bound_answers_meter_and_process_exit() -> Result<()> {
-    rejected_after_recovery(
-        true,
+    isolated_recovery(
+        Recovery::Repair,
         Some(|calls| calls[2]["result"]["review"]["material"]["candidate_ref"] = json!("foreign")),
     )?;
-    rejected_after_recovery(
-        true,
+    isolated_recovery(
+        Recovery::Repair,
         Some(|calls| calls[4]["result"]["usage"]["input_tokens"] = json!(7)),
     )?;
-    rejected_after_recovery(
-        false,
+    isolated_recovery(
+        Recovery::Reclaim,
         Some(|calls| calls[2]["result"]["interrupted"] = json!(false)),
     )?;
-    rejected_after_recovery(false, Some(|calls| calls[4]["pgid"] = json!(0)))?;
-    rejected_after_recovery(false, Some(|calls| calls[2]["pgid"] = json!(0)))?;
-    rejected_after_recovery(
-        false,
+    isolated_recovery(Recovery::Reclaim, Some(|calls| calls[4]["pgid"] = json!(0)))?;
+    isolated_recovery(Recovery::Reclaim, Some(|calls| calls[2]["pgid"] = json!(0)))?;
+    isolated_recovery(
+        Recovery::Reclaim,
         Some(|calls| calls[4]["result"]["material"]["call_id"] = json!("old")),
     )?;
     Ok(())
 }
 
-fn rejected_after_recovery(repair: bool, alter: Option<fn(&mut [Value])>) -> Result<()> {
+#[derive(PartialEq)]
+enum Recovery {
+    Reclaim,
+    Repair,
+    InterruptedRepair,
+    NoPermission,
+    MissingDelivery,
+}
+
+#[test]
+fn an_interrupted_delegate_cannot_be_archived_as_a_separate_repair() -> Result<()> {
+    isolated_recovery(Recovery::InterruptedRepair, None)
+}
+
+#[test]
+fn sealed_delivery_without_permission_stays_unconfirmed_after_restore() -> Result<()> {
+    isolated_recovery(Recovery::NoPermission, None)?;
+    isolated_recovery(Recovery::MissingDelivery, None)?;
+    isolated_recovery(
+        Recovery::NoPermission,
+        Some(|rows| rows[2]["result"]["ack"] = json!(false)),
+    )?;
+    isolated_recovery(
+        Recovery::NoPermission,
+        Some(|rows| rows[3]["result"]["revoked"] = json!(false)),
+    )?;
+    Ok(())
+}
+
+fn isolated_recovery(case: Recovery, alter: Option<fn(&mut [Value])>) -> Result<()> {
+    let repair = matches!(case, Recovery::Repair | Recovery::InterruptedRepair);
+    let reclaimed = case == Recovery::Reclaim;
+    let seal_only = !repair && !reclaimed;
     let (dir, mut store, f) = tests::claimed_with("B")?;
     let runs = dir.path().canonicalize()?.join("runs");
     let path = runs.join(&f.run);
     let (db, key) = setup(&path, &f.run)?;
     delivery::claim(&db, &key, 1)?;
-    if repair {
+    if !reclaimed {
         let op = format!("{}-op-5", f.run);
         delivery::intent(&db, &key, 1)?;
-        delivery::delivered(&db, &key, 1)?;
-        delivery::authorize_repair(&db, &key, delivery::Repair::Rereview, &op)?;
-        delivery::finish_rereview(&db, &key, &op, false)?;
-        delivery::stop(&db, &key, 1, delivery::Reason::Uncertain)?;
+        if case != Recovery::MissingDelivery {
+            delivery::delivered(&db, &key, 1)?;
+        }
+        if case == Recovery::InterruptedRepair {
+            assert!(!delivery::recover(&db, &key, 2)?);
+        }
+        if repair {
+            delivery::authorize_repair(&db, &key, delivery::Repair::Rereview, &op)?;
+            delivery::finish_rereview(&db, &key, &op, false)?;
+        }
+        let owner = if case == Recovery::InterruptedRepair {
+            2
+        } else {
+            1
+        };
+        delivery::stop(&db, &key, owner, delivery::Reason::Uncertain)?;
     } else {
         assert!(delivery::recover(&db, &key, 2)?);
         delivery::intent(&db, &key, 2)?;
         delivery::acknowledge(&db, &key, 2, false)?;
     }
-    write_evidence(&path, &db, &key, false, alter.unwrap_or(|_| {}))?;
+    write_evidence(&path, &db, &key, false, seal_only, alter.unwrap_or(|_| {}))?;
     let history = delivery::archive(&db)?.unwrap();
     drop(db);
     let (request, _) = terminal(&key);
@@ -328,7 +376,11 @@ fn rejected_after_recovery(repair: bool, alter: Option<fn(&mut [Value])>) -> Res
         )?;
     }
     let mut next = store.book.clone();
-    next.isolate("复核未通过");
+    next.isolate(if seal_only {
+        "未授权本次补审"
+    } else {
+        "复核未通过"
+    });
     store.commit("finish", json!({"status":"error"}), next)?;
     tests::close(&dir, store)?;
     let archive = TempDir::new()?;
@@ -341,7 +393,12 @@ fn rejected_after_recovery(repair: bool, alter: Option<fn(&mut [Value])>) -> Res
         None,
         false,
     );
-    if alter.is_some() {
+    if alter.is_some()
+        || matches!(
+            case,
+            Recovery::MissingDelivery | Recovery::InterruptedRepair
+        )
+    {
         assert!(result.is_err(), "伪造的复核证据不得生成备份");
         return Ok(());
     }
@@ -353,21 +410,38 @@ fn rejected_after_recovery(repair: bool, alter: Option<fn(&mut [Value])>) -> Res
     assert_eq!(restored["receipts"], 0);
     assert_eq!(restored["unsettled"], json!({}));
     let manifest: Value = serde_json::from_slice(&read(&copy.join("manifest.json"))?)?;
-    assert_eq!(manifest["operations"][&f.run].as_array().unwrap().len(), 5);
+    assert_eq!(
+        manifest["operations"][&f.run].as_array().unwrap().len(),
+        if seal_only { 4 } else { 5 }
+    );
     assert_eq!(manifest["interrupted"][&f.run]["writer_closed"], true);
     let run = copy.join("runs").join(&f.run);
     let ledger = stopped_db(&run.join("vault/supervisor.sqlite3"))?;
     assert_eq!(delivery::archive(&ledger)?, Some(history));
     let record = delivery::inspect(&ledger)?.unwrap();
-    assert_eq!(record.owner, if repair { 1 } else { 2 });
-    assert_eq!(record.snapshot.review, (!repair).then_some(false));
+    assert_eq!(record.owner, if reclaimed { 2 } else { 1 });
+    assert_eq!(record.snapshot.review, reclaimed.then_some(false));
     assert_eq!(record.rereview_passed, repair.then_some(false));
     let evidence: Value = serde_json::from_slice(&read(&run.join("evidence.json"))?)?;
     assert_eq!(evidence["proofs"], json!([]));
     let calls = &evidence["observations"];
-    assert_eq!(calls[2]["exit"], if repair { 0 } else { 75 });
-    assert_eq!(calls[2]["actual"], if repair { 12 } else { 8 });
-    assert_eq!(calls[4]["actual"], 4);
+    assert_eq!(calls[2]["exit"], if reclaimed { 75 } else { 0 });
+    assert_eq!(calls[2]["actual"], if reclaimed { 8 } else { 12 });
+    if seal_only {
+        assert_eq!(record.snapshot.state, State::Uncertain);
+        assert!(record.rereview.is_none());
+        assert_eq!(calls[3]["action"], "seal");
+        assert_eq!(calls[2]["result"]["review"]["accepted"], true);
+        assert!(
+            !calls
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["action"] == "rereview")
+        );
+    } else {
+        assert_eq!(calls[4]["actual"], 4);
+    }
     Ok(())
 }
 

@@ -332,6 +332,38 @@ fn sealed(root: &Path) -> Result<(Value, Lab, Value)> {
 }
 
 #[test]
+fn sealed_pilot_records_drift_of_the_sealed_copy_before_repair() -> Result<()> {
+    let dir = host::offline::workspace()?;
+    let root = dir.path();
+    let (spec, lab, _) = sealed(root)?;
+    let file = lab.path.join("sealed/units.py");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+    fs::write(file, b"drift")?;
+    let (tx, _rx) = mpsc::channel();
+    assert!(
+        resume_at(
+            Recovery::Reviewing {
+                allow_rereview: true
+            },
+            root.into(),
+            root,
+            spec,
+            tx,
+            None
+        )
+        .is_err()
+    );
+    let record = delivery::inspect(&lab.db)?.unwrap();
+    assert!(
+        record
+            .rejections
+            .contains(&delivery::Rejection::CandidateChanged)
+    );
+    assert!(record.rereview.is_none());
+    Ok(())
+}
+
+#[test]
 fn sealed_pilot_cannot_replay_an_unapproved_review() -> Result<()> {
     let dir = host::offline::workspace()?;
     let root = dir.path();

@@ -247,47 +247,57 @@ fn handoff(src: &Path, live: bool, call: &Value, evidence: &Value) -> Result<()>
     Ok(())
 }
 
-// A recovered review runs in its own process after the grant has been sealed.
-// Only the interrupted original delegate may have a nonzero intermediate exit.
-fn rejected_review<'a>(
+// A sealed attempt can stop before a repair is authorized or after a
+// separate review rejects the candidate. Neither creates a task receipt.
+fn sealed_attempt<'a>(
     src: &Path,
     live: bool,
     calls: &[&'a Value],
     evidence: &Value,
 ) -> Result<&'a Value> {
-    let [.., delegate, seal, review] = calls else {
-        anyhow::bail!("缺少委派、封存或复核调用")
-    };
-    let record = crate::trial::delivery::from_archive(&evidence["completion_delivery"])?;
+    use crate::trial::delivery::{self, State};
+    let history = &evidence["completion_delivery"];
+    let record = delivery::from_archive(history)?;
     let key = &record.binding;
-    if let Some(op) = &record.rereview {
-        ensure!(
-            record.snapshot.review.is_none()
-                && record.rereview_passed == Some(false)
-                && review["operation_id"] == *op
-                && delegate["exit"] == 0
-                && delegate["result"].get("interrupted").is_none()
-                && deliveries::matches_material(
-                    key,
-                    &delegate["result"]["review"]["material"],
-                    delegate
-                )
-                && delegate["result"]["review"]["accepted"] == true,
-            "补审拒绝与原委派终态冲突"
-        );
-    } else {
-        ensure!(
-            record.owner > key.epoch
-                && record.snapshot.review == Some(false)
-                && delegate["exit"] == 75
-                && delegate["result"]["interrupted"] == true
-                && delegate["result"].get("review").is_none(),
-            "未核实原委派中断和重领后的拒绝答复"
-        );
-    }
+    let (delegate, seal) = match calls {
+        [.., delegate, seal, review] if review["action"] == "rereview" => {
+            // deliveries::record already binds this one review to its original
+            // delegate, operation and call. Here the answer must be a rejection.
+            ensure!(
+                record.snapshot.review.or(record.rereview_passed) == Some(false)
+                    && review["reserved"] == 80000
+                    && review["result"]["accepted"] == false
+                    && review["actual"] == usage(review)?,
+                "独立复核拒绝记录不符"
+            );
+            if live {
+                exited(&review["pgid"])?;
+            }
+            (delegate, seal)
+        }
+        [.., delegate, seal] if seal["action"] == "seal" => {
+            // An intent alone is not delivery. The validated history must show
+            // receipt before the supervisor stopped the original work item.
+            let events = history["events"].as_array().context("缺少投递记录")?;
+            ensure!(
+                record.owner == key.epoch
+                    && key.project_run.is_none()
+                    && record.snapshot.state == State::Uncertain
+                    && record.snapshot.review.is_none()
+                    && record.rereview.is_none()
+                    && matches!(events.as_slice(),[..,previous,_] if previous["action"]=="delivered")
+                    && calls.iter().all(|c| c["action"] != "rereview")
+                    && deliveries::original_answer(key, delegate),
+                "封存后隔离缺少未确认的原投递"
+            );
+            (delegate, seal)
+        }
+        _ => anyhow::bail!("缺少委派或封存调用"),
+    };
     ensure!(
         seal["adapter"] == "grant"
             && seal["action"] == "seal"
+            && seal["exit"] == 0
             && seal["reserved"] == 0
             && seal["actual"] == 0
             && seal["result"]["revoked"] == true
@@ -300,17 +310,8 @@ fn rejected_review<'a>(
             && delegate["result"]["writer"] == json_file(&src.join("vault/written.json"))?,
         "复核缺少原候选封存证据"
     );
-    ensure!(
-        review["adapter"] == "codex_actor"
-            && review["reserved"] == 80000
-            && review["exit"] == 0
-            && review["result"]["accepted"] == false
-            && review["actual"] == usage(review)?,
-        "独立复核拒绝记录不符"
-    );
     if live {
         exited(&seal["pgid"])?;
-        exited(&review["pgid"])?;
     }
     Ok(delegate)
 }
@@ -342,9 +343,9 @@ fn failed(
         .collect();
     let last = calls.last().context("缺少写入操作")?;
     let direct = evidence["state"]["mode"] == "A";
-    let recovered = !direct && last["action"] == "rereview";
-    let writer_call = if recovered {
-        rejected_review(src, live, &calls, evidence)?
+    let sealed = !direct && matches!(last["action"].as_str(), Some("rereview" | "seal"));
+    let writer_call = if sealed {
+        sealed_attempt(src, live, &calls, evidence)?
     } else {
         *last
     };
@@ -398,7 +399,7 @@ fn failed(
         );
         None
     };
-    let closed = if recovered {
+    let closed = if sealed {
         true
     } else if !direct && let Some(history) = evidence.get("completion_delivery") {
         let record = crate::trial::delivery::from_archive(history)?;
@@ -441,7 +442,10 @@ fn failed(
                 && c["ended_us"].is_u64()
                 && (i + 1 == calls.len()
                     || c["exit"] == 0
-                    || (recovered && c["call_id"] == writer_call["call_id"] && c["exit"] == 75)),
+                    || (sealed
+                        && last["action"] == "rereview"
+                        && c["call_id"] == writer_call["call_id"]
+                        && c["exit"] == 75)),
             "调用未退出或标识冲突"
         );
         if c["actual"].is_null() {

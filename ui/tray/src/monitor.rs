@@ -517,6 +517,22 @@ mod tests {
     }
 
     #[test]
+    fn recovered_receipt_needs_no_reconstructed_activity() {
+        let (_tmp, path, mut card) = fixture();
+        card["schema"] = json!(SCHEMA);
+        card["completed"] = json!(1);
+        card["pending"] = json!(0);
+        card["task"] = serde_json::from_str(include_str!(
+            "../../../tests/pilot/monitor-recovered-task.json"
+        ))
+        .unwrap();
+        let done = load(&path, &card);
+        assert_eq!(done.status, Status::Done);
+        assert_eq!(done.settled_tokens, Some(31));
+        assert!(done.activity.is_none());
+    }
+
+    #[test]
     fn v2_uses_only_the_public_card_and_requires_committed_delivery() {
         let (_tmp, path, mut card) = fixture();
         let snap = load(&path, &card);

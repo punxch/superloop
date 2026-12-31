@@ -74,6 +74,18 @@ pub(super) fn record(
     Ok(())
 }
 
+// A separate repair follows a completed delegate whose answer was delivered
+// but not confirmed. Reclaiming a work item instead requires a proven interruption.
+pub(super) fn original_answer(key: &delivery::Binding, call: &Value) -> bool {
+    let result = &call["result"];
+    call["exit"] == 0
+        && result.get("interrupted").is_none()
+        && result["ack"] == true
+        && result["review"]["accepted"] == true
+        && result["bridge"]["invocation_id"] == key.invocation
+        && matches_material(key, &result["review"]["material"], call)
+}
+
 fn verify_answers(record: &delivery::Record, call: &Value, rows: &[Value]) -> Result<()> {
     let key = &record.binding;
     let result = &call["result"];
@@ -92,21 +104,19 @@ fn verify_answers(record: &delivery::Record, call: &Value, rows: &[Value]) -> Re
     let (answer, review_call) = if result["interrupted"] == true || record.rereview.is_some() {
         let new = repairs.next().context("缺少新复核调用")?;
         ensure!(
-            ((call["exit"] == 75
-                && result["interrupted"] == true
-                && result.get("review").is_none())
-                || (record.rereview.is_some()
-                    && call["exit"] == 0
-                    && result["review"]["material"]["invocation_id"] == key.invocation))
-                && new["adapter"] == "codex_actor"
+            new["adapter"] == "codex_actor"
                 && new["exit"] == 0
                 && new["actual"].as_u64().is_some_and(|v| v > 0)
                 && new["group_closed"] == true
                 && new["started_us"].as_u64().context("缺少复核时间")?
                     >= call["ended_us"].as_u64().context("缺少原调用退出时间")?
                 && match &record.rereview {
-                    Some(op) => new["operation_id"] == *op,
-                    None => record.owner > key.epoch,
+                    Some(op) => original_answer(key, call) && new["operation_id"] == *op,
+                    None =>
+                        record.owner > key.epoch
+                            && call["exit"] == 75
+                            && result["interrupted"] == true
+                            && result.get("review").is_none(),
                 },
             "恢复与复核调用冲突"
         );
@@ -136,7 +146,7 @@ fn verify_answers(record: &delivery::Record, call: &Value, rows: &[Value]) -> Re
     Ok(())
 }
 
-pub(super) fn matches_material(key: &delivery::Binding, material: &Value, call: &Value) -> bool {
+fn matches_material(key: &delivery::Binding, material: &Value, call: &Value) -> bool {
     material["invocation_id"] == key.invocation
         && material["permit_ref"] == key.permit_ref
         && material["candidate_ref"] == key.candidate_ref
