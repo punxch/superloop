@@ -38,16 +38,18 @@ def refused(fn):
     raise AssertionError("expected refusal")
 
 
-class Trial:
+class ProbeHarness:
+    worker_name = "internal_install_probe.py"
+    modules = ("internal_install.py", "protected_fs.py")
+
     def __init__(self, work, end, source):
         self.work, self.end, self.source = work, end, source
         self.blob = (ROOT / CURRENT.archive).read_bytes()
         self.probes = self.launches = 0
         self.bootstrap = Path(tempfile.mkdtemp(prefix="internal-bootstrap-", dir=TEMP))
-        self.worker = self.bootstrap / "internal_install_probe.py"
+        self.worker = self.bootstrap / self.worker_name
         with directory(self.bootstrap) as fd:
-            for path in (HERE / self.worker.name, ROOT / "packaging/internal_install.py",
-                         ROOT / "packaging/protected_fs.py"):
+            for path in (HERE / self.worker.name, *(ROOT / "packaging" / m for m in self.modules)):
                 install.create(fd, path.name, path.read_bytes(), 0o400)
             os.fchmod(fd, 0o500)
             self.scripts = inventory(fd, os.fstat(fd).st_dev)
@@ -68,16 +70,11 @@ class Trial:
         self.save(label + ".path", stage.root)
         return stage
 
-    def ready(self, label):
-        stage = self.fresh(label)
-        pin = stage.install(PINS, self.blob)
-        return stage, pin
-
-    def run(self, cwd, command, request=b"", extra=None):
+    def run(self, cwd, command, request=b"", extra=None, *, policy=POLICY):
         self.reserve()
         with directory(self.bootstrap) as fd:
             assert inventory(fd, os.fstat(fd).st_dev) == self.scripts
-        with subprocess.Popen(["/usr/bin/sandbox-exec", "-p", POLICY, *command],
+        with subprocess.Popen(["/usr/bin/sandbox-exec", "-p", policy, *command],
                               cwd=cwd, start_new_session=True, env={**ENV, **(extra or {})},
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
             out, err = p.communicate(request, timeout=10)
@@ -91,6 +88,13 @@ class Trial:
             pid=p.pid, exit=p.returncode, out=out.decode(), err=err.decode())))
         assert not err, err[-300:]
         return p.returncode, out.strip()
+
+
+class Trial(ProbeHarness):
+    def ready(self, label):
+        stage = self.fresh(label)
+        pin = stage.install(PINS, self.blob)
+        return stage, pin
 
     def verify(self, stage, pin, *, accept=False, extra=None, fields=None):
         self.probes += 1
