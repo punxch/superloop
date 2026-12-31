@@ -434,6 +434,10 @@ mod tests {
     }
 
     fn sample() -> Result<(tempfile::TempDir, PathBuf, Store)> {
+        sample_mode("A")
+    }
+
+    fn sample_mode(mode: &str) -> Result<(tempfile::TempDir, PathBuf, Store)> {
         let tmp = tempfile::tempdir()?;
         let dir = tmp.path().canonicalize()?;
         for name in ["inbox", "requests", "cards"] {
@@ -442,7 +446,7 @@ mod tests {
         let (mut store, _) = start(&dir, "sample", false)?;
         let request = json!({
             "protocol_version":1,"window":"sample","request_id":"r1","session":"local",
-            "op":{"type":"submit","order":{"name":"甲","text":"逐项限幅","mode":"A","steps":[{"limit":13}]}}
+            "op":{"type":"submit","order":{"name":"甲","text":"逐项限幅","mode":mode,"steps":[{"limit":13}]}}
         });
         fs::write(dir.join("inbox/one.txt"), request.to_string())?;
         store.accept(
@@ -451,6 +455,34 @@ mod tests {
             &Ready::default(),
         )?;
         Ok((tmp, dir, store))
+    }
+
+    #[test]
+    fn restarting_a_b_window_keeps_the_original_slot_and_intake() -> Result<()> {
+        let (_tmp, dir, mut store) = sample_mode("B")?;
+        let mut next = store.book.clone();
+        let ready = Ready {
+            b: true,
+            ..Ready::default()
+        };
+        let flight = next.claim("sample", &ready).context("没有待办")?;
+        store.commit("claim", json!(flight), next)?;
+        assert!(crate::pilot::backup::audit_live(&store.db, "sample", None, &dir).is_err());
+        drop(store);
+        let (mut store, inbox) = start(&dir, "sample", true)?;
+        assert_eq!(store.book.launches, 1);
+        assert_eq!(store.book.active.as_ref().unwrap().run, flight.run);
+        assert!(store.book.claim("sample", &ready).is_none());
+        assert!(inbox.seen.contains("one.txt"));
+        assert_eq!(
+            store.db.query_row(
+                "SELECT count(*) FROM attempts WHERE finished IS NULL",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            1
+        );
+        Ok(())
     }
 
     #[test]

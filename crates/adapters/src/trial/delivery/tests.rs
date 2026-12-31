@@ -12,6 +12,7 @@ fn binding() -> Binding {
         contract_ref: "b".repeat(64),
         invocation: "bridge-id".into(),
         candidate_ref: "c".repeat(64),
+        completion_ref: "d".repeat(64),
     }
 }
 

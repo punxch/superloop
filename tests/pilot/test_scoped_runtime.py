@@ -48,6 +48,17 @@ time.sleep(5)
             with self.assertRaises(ProcessLookupError):
                 os.kill(int(pid), 0)
 
+    def test_close_requires_a_positive_exit_check_even_after_transient_denial(self):
+        launch = dispatch.Launch(self.grant)
+        with patch.object(dispatch.buddy, "group_gone", side_effect=[PermissionError(), None]) as probe:
+            launch.closed("sender", 42)
+            self.assertEqual(probe.call_count, 2)
+        with (patch.object(dispatch.buddy, "group_gone", side_effect=PermissionError()),
+              patch.object(time, "monotonic", side_effect=[10, 13])):
+            with self.assertRaises(PermissionError):
+                launch.closed("review", 42)
+        self.assertFalse((self.vault / "review-closed.json").exists())
+
     def test_project_cancel_reaps_silent_sender_and_descendants(self):
         with patch.object(dispatch.codex, "CODEX", self.fake):
             with self.assertRaisesRegex(dispatch.buddy.Rejected, "revoked"):

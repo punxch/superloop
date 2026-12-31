@@ -11,6 +11,9 @@ mod tests {
             "ended_ns":4000000,"invocation_id":"i","outcome":"completed","changed_files":1}});
         let writer = json!({"started_ns":2100000,"ended_ns":4100000,"usage":{"input_tokens":16,"output_tokens":4}});
         assert_eq!(delegation::handoff_usage("R1", &handoff, &writer)?, 36);
+        let mut inflated = writer.clone();
+        inflated["usage"]["cache_read_input_tokens"] = json!(17);
+        assert!(delegation::handoff_usage("R1", &handoff, &inflated).is_err());
         handoff["bridge"]["invocation_id"] = json!("stale");
         assert!(delegation::handoff_usage("R1", &handoff, &writer).is_err());
         handoff["bridge"]["invocation_id"] = json!("i");
@@ -51,6 +54,13 @@ fn bound(lab: &Lab, record: &Record) -> Result<()> {
             && !v.join("cancel").try_exists()?
             && !v.join("execution-timeout").try_exists()?,
         "委派已失效或归属漂移"
+    );
+    ensure!(
+        delivery::completion_ref(
+            &json_file(&v.join("handoff.json"))?,
+            &json_file(&v.join("written.json"))?
+        )? == key.completion_ref,
+        delivery::Rejection::EvidenceChanged
     );
     host::delegation_closed(&lab.path)?;
     let start = json_file(&v.join("delegate-started.json"))?;
@@ -95,10 +105,10 @@ fn gate(lab: &Lab) -> Result<File> {
     let runs = lab.path.parent().context("运行目录")?;
     let gate = File::open(runs)?;
     gate.lock()?;
-    ensure!(
-        !lab.path.join("vault/cancel").try_exists()?
-            && !runs.join(format!(".cancel-{}", lab.job)).try_exists()?
-    );
+    ensure!(!host::cancelled_at(
+        &lab.path,
+        lab.step.as_ref().and_then(step::Step::project_run)
+    )?);
     Ok(gate)
 }
 
@@ -111,6 +121,7 @@ pub(super) fn review_once(lab: &mut Lab, record: &Record, repair: bool) -> Resul
             && !v.join("rereview-closed.json").try_exists()?
     );
     let guard = gate(lab)?;
+    host::review_seconds(&lab.path)?;
     ensure!(
         lab.db.query_row(
             "SELECT sum(coalesce(actual,reserved))<=420000 AND count(actual)=count(*) FROM calls",
@@ -169,10 +180,16 @@ fn publish(lab: &Lab) -> Result<()> {
 
 // Settle only the two finished turns. Exit 75 identifies the interrupted
 // composite invocation, not an invented successful reviewer transcript.
-fn settle(lab: &mut Lab, key: &Binding, request: &Value, writer: &Value) -> Result<()> {
+fn settle(
+    lab: &mut Lab,
+    key: &Binding,
+    request: &Value,
+    writer: &Value,
+    actual: u64,
+) -> Result<()> {
     let v = lab.path.join("vault");
     let start = json_file(&v.join("delegate-started.json"))?;
-    let actual = delegation::handoff_usage(&lab.job, request, writer)?;
+
     let sender = &request["dispatch"];
     ensure!(
         lab.threads.insert(
@@ -234,9 +251,7 @@ fn reclaim(lab: &mut Lab) -> Result<(Value, Value)> {
         publish(lab)?;
         anyhow::bail!("已提交复核意图，禁止重放");
     }
-    let permit = json_file(&v.join("permit.json"))?;
-    let request = json_file(&v.join("handoff.json"))?;
-    let writer = json_file(&v.join("written.json"))?;
+    let handoff = host::writer_handoff(&lab.path, key)?;
     for name in [
         "review-allow.json",
         "review-intent.json",
@@ -248,47 +263,11 @@ fn reclaim(lab: &mut Lab) -> Result<(Value, Value)> {
     ] {
         ensure!(!v.join(name).try_exists()?, "已有复核或撤销证据");
     }
-    for role in ["sender", "editor", "worker"] {
-        ensure!(
-            v.join(format!("{role}-closed.json")).is_file(),
-            "退出记录不全"
-        );
-    }
-    for name in [
-        "job_id",
-        "step_id",
-        "attempt_id",
-        "operation_id",
-        "call_id",
-        "epoch",
-        "contract_ref",
-        "baseline_ref",
-        "public_ref",
-    ] {
-        ensure!(writer[name] == permit[name], "作者归属冲突");
-    }
-    ensure!(
-        writer["permit_ref"] == key.permit_ref
-            && writer["writer_closed"] == true
-            && writer["writer_verified"] == true
-            && writer["exit"] == 0
-            && writer["candidate_ref"] == key.candidate_ref
-            && permit["expires"]
-                .as_u64()
-                .is_some_and(|t| t > now() / 1_000_000 + 25)
-            && request["invocation_id"] == key.invocation
-            && request["permit_ref"] == key.permit_ref
-            && request["candidate_ref"] == key.candidate_ref
-            && request["diff_ref"] == hash(v.join("review.patch"))?,
-        "待办过期或交接材料漂移"
-    );
-    gone(writer["pgid"].as_u64().context("作者进程组不明")?)?;
-    delegation::handoff_usage(&lab.job, &request, &writer)?;
     ensure!(delivery::recover(&lab.db, key, epoch)?, "待办不可重领");
     publish(lab)?;
-    settle(lab, key, &request, &writer)?;
+    settle(lab, key, &handoff.request, &handoff.writer, handoff.usage)?;
     create(&v.join("review-allow.json"), &approval(key, &v)?)?;
-    Ok((request, writer))
+    Ok((handoff.request, handoff.writer))
 }
 
 fn continue_attempt(lab: &mut Lab) -> Result<Value> {
@@ -359,9 +338,12 @@ fn resume_at(
     ensure!(
         scopes.len() == 2
             && scopes[0]["result"]["thread"] != scopes[1]["result"]["thread"]
-            && scopes.iter().all(|s| s["actual"]
-                .as_u64()
-                .is_some_and(|n| (1..=80000).contains(&n))
+            && scopes.iter().all(|s| s["result"]["thread"]
+                .as_str()
+                .is_some_and(|n| !n.is_empty())
+                && s["actual"]
+                    .as_u64()
+                    .is_some_and(|n| (1..=80000).contains(&n))
                 && s["result"]["files"] == json!(["units.py"])),
         "缺少独立定界证明"
     );
@@ -379,7 +361,10 @@ fn resume_at(
         a.begin("delegate");
     }
     let result = continue_attempt(&mut lab);
-    if result.is_err() {
+    if let Err(error) = &result {
+        if let Some(reason) = error.downcast_ref::<delivery::Rejection>() {
+            delivery::note_rejection(&lab.db, *reason)?;
+        }
         lab.quarantine()?;
     }
     lab.archive()?;

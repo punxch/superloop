@@ -53,8 +53,10 @@ impl Feed {
             && let (Some(old), Some(new)) = (&previous.activity, &snapshot.activity)
             && old.run == new.run
             && old.revision.is_some()
-            && (new.revision < old.revision
-                || new.revision == old.revision && old != new
+            && (new.started_ms < old.started_ms
+                || new.started_ms > old.started_ms && snapshot.seq <= previous.seq
+                || new.started_ms == old.started_ms
+                    && (new.revision < old.revision || new.revision == old.revision && old != new)
                 || new.events.last().map(|e| e.part) < old.events.last().map(|e| e.part)
                 || old.delivery.is_some_and(|prior| {
                     new.events.last().is_some_and(|e| e.part == prior.part)
@@ -131,6 +133,15 @@ mod tests {
         assert!(feed.publish(generation, card(7)));
         assert!(!feed.publish(generation, card(6)));
         assert_eq!(feed.snapshot(), card(7));
+        // A fresh supervisor starts its activity counter at one. Only a
+        // committed queue transition can introduce that new time origin.
+        let mut restarted = card(1);
+        restarted.activity.as_mut().unwrap().started_ms = 2;
+        assert!(!feed.publish(generation, restarted.clone()));
+        restarted.seq = 4;
+        assert!(feed.publish(generation, restarted.clone()));
+        assert!(!feed.publish(generation, card(8)));
+        assert_eq!(feed.snapshot(), restarted);
     }
 
     #[test]

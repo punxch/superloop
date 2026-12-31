@@ -134,8 +134,17 @@ fn load_lab(root: PathBuf, path: PathBuf, step: step::Step, pending: bool) -> Re
                 calls += 1;
                 ensure!(
                     event["call_id"] == format!("{job}-call-{calls}")
+                        && event["operation_id"] == format!("{job}-op-{calls}")
                         && event["exit"] == 0
                         && event["group_closed"] == true
+                );
+                let (role,actual):(String,i64)=db.query_row(
+                    "SELECT role,actual FROM calls WHERE operation=?1 AND call=?2 AND exit=0 AND end>=start AND actual BETWEEN 0 AND reserved",
+                    params![format!("{job}-op-{calls}"),format!("{job}-call-{calls}")],
+                    |r|Ok((r.get(0)?,r.get(1)?)))?;
+                ensure!(
+                    event["action"] == role && event["actual"] == actual,
+                    "调用账与终态记录不符"
                 );
                 gone(event["pgid"].as_u64().context("缺少退出信息")?)?;
                 if let Some(t) = event["result"]["thread"].as_str() {
@@ -259,13 +268,28 @@ pub(crate) fn verify(
     tx: mpsc::Sender<Value>,
     expected: &Value,
 ) -> Result<(Value, Value)> {
-    let mut lab = reopen(spec, tx)?;
+    verify_pending(reopen(spec, tx)?, expected)
+}
+
+fn verify_pending(mut lab: Lab, expected: &Value) -> Result<(Value, Value)> {
     ensure!(lab.state.phase == Phase::Verifying && lab.state.grant_used);
     let path = lab.path.join("report.pending");
     ensure!(&hash(&path)? == expected);
-    let report: Report = serde_json::from_value(json_file(&path)?)?;
+    let original = json_file(&path)?;
+    let row:String=lab.db.query_row("SELECT data FROM observations WHERE json_extract(data,'$.action')='verify' ORDER BY rowid DESC LIMIT 1",[],|r|r.get(0))?;
+    let observed: Value = serde_json::from_str(&row)?;
     ensure!(
-        report.binding.job_id == lab.job
+        observed["result"] == original
+            && observed["operation_id"] == original["operation_id"]
+            && observed["call_id"] == original["call_id"]
+            && !lab.path.join("vault/report.isolated").try_exists()?,
+        "旧报告与原验收操作冲突"
+    );
+    let report: Report = serde_json::from_value(original)?;
+    ensure!(
+        report.binding.epoch == lab.state.epoch
+            && report.environment_ref == lab.contract["environment_ref"]
+            && report.binding.job_id == lab.job
             && Some(&report.binding.candidate_ref) == lab.state.candidate.as_ref()
             && Some(&report.binding.contract_ref) == lab.state.contract.as_ref()
     );

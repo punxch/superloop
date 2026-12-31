@@ -120,7 +120,9 @@ class Launch:
             try:
                 buddy.group_gone(pgid)
                 break
-            except buddy.Rejected:
+            except (buddy.Rejected, PermissionError):
+                # A transient EPERM while descendants drain is inconclusive.
+                # Never issue the receipt unless the group is proven gone.
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(0.02)
@@ -429,15 +431,19 @@ async def edit(temp, env, *, launch):
             launch.closed("editor", proc.pid)
 
 
+def review_identity(grant, invocation, candidate, diff):
+    return dict(permit_ref=grant.refs["permit_ref"], invocation_id=invocation,
+                candidate_ref=buddy.digest(candidate), diff_ref=buddy.digest(diff))
+
+
 async def request_review(launch, audit, diff, first, claimed_ns):
     """Only the supervisor can persist a delivery and authorize its first review."""
     grant = launch.grant
     need("supervisor" in grant.permit, "missing_supervisor")
     vault = grant.vault
     invocation = audit["invocation_id"]
-    candidate = buddy.digest(grant.check(baseline=False)[0])
-    identity = dict(permit_ref=grant.refs["permit_ref"], invocation_id=invocation,
-                    candidate_ref=candidate, diff_ref=buddy.digest(diff))
+    identity = review_identity(grant, invocation, grant.check(baseline=False)[0], diff)
+    candidate = identity["candidate_ref"]
     request = dict(**identity, dispatch=first, claimed_ns=claimed_ns,
                    bridge=dict(started_ns=rack.nanos(audit["started_at"]),
                                ended_ns=rack.nanos(audit["completed_at"]),
@@ -484,8 +490,7 @@ def review_material(launch, temp, step, invocation, diff):
     grant = launch.grant
     started = time.time_ns()
     candidate = buddy.read(grant.vault / "review-units.py", buddy.LIMIT)[0]
-    identity = dict(permit_ref=grant.refs["permit_ref"], invocation_id=invocation,
-                    candidate_ref=buddy.digest(candidate), diff_ref=buddy.digest(diff))
+    identity = review_identity(grant, invocation, candidate, diff)
 
     def verify():
         need(codex.parse_json(buddy.read(grant.vault / "review-allow.json")[0]) == identity
@@ -533,10 +538,12 @@ async def cycle(run, temp, prompt):
     launch.check()
     evidence = ("accepted.json", "claimed.json", "outcome.json", "bridge.jsonl",
                 "wake.json", "leader.json", "usage.json")
+    roles = ("sender", "editor", "worker", "review", "rereview")
+    receipts = [f"{role}-{phase}.json" for role in roles for phase in ("intent", "closed")]
     need(parent > 1 and not any(os.path.lexists(temp / key) for key in evidence)
          and not any(os.path.lexists(grant.vault / key) for key in
-                     ("used", "written.json", "dispatch-start.json", "sender-intent.json",
-                      "editor-intent.json", "worker-intent.json", "review-intent.json",
+                     ("used", "written.json", "dispatch-start.json", *receipts,
+                      "review.patch", "review-units.py", "execution-timeout",
                       "buddy-started.json", "buddy-ended.json", "buddy-meter.json",
                       "handoff.json", "handoff-ready", "review-allow.json", "handoff-denied",
                       *evidence)), "already_claimed")
@@ -645,9 +652,8 @@ class SealedReview:
              and all(isinstance(request[k], str) and 0 < len(request[k]) <= 256
                      and request[k] != original.refs[k] for k in ("operation_id", "call_id")), "rereview_binding")
         self.refs = original.refs | request
-        # A restarted supervisor is the direct parent. Neither the old PID nor
-        # the expired writer deadline can authorize this new read-only call.
-        self.permit = {"expires": time.time() + 205}
+        # A restart changes the parent, never the original deadline.
+        self.permit = {"expires": min(original.permit["expires"], time.time() + 205)}
         if "project" in original.permit:
             self.permit["project"] = original.permit["project"]
         self.approval = codex.parse_json(buddy.read(self.vault / "review-allow.json")[0])

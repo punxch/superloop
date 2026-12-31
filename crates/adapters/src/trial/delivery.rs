@@ -18,6 +18,11 @@ pub(crate) struct Binding {
     pub contract_ref: String,
     pub invocation: String,
     pub candidate_ref: String,
+    pub completion_ref: String,
+}
+
+pub(crate) fn completion_ref(request: &Value, writer: &Value) -> Result<String> {
+    Ok(super::digest(&serde_json::to_vec(&(request, writer))?))
 }
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -31,7 +36,17 @@ pub(crate) enum Rejection {
     WrongPermit,
     WrongContract,
     CandidateChanged,
+    EvidenceChanged,
+    Expired,
+    MissingExit,
 }
+
+impl std::fmt::Display for Rejection {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "投递拒收 {self:?}")
+    }
+}
+impl std::error::Error for Rejection {}
 
 impl Binding {
     fn operation_number(&self, op: &str) -> Result<u64> {
@@ -71,7 +86,8 @@ impl Binding {
         ensure!(
             digest(&self.permit_ref)
                 && digest(&self.contract_ref)
-                && (digest(&self.candidate_ref) || failed && self.candidate_ref.is_empty()),
+                && (digest(&self.candidate_ref) || failed && self.candidate_ref.is_empty())
+                && (digest(&self.completion_ref) || failed && self.completion_ref.is_empty()),
             "投递摘要不完整"
         );
         ensure!(
@@ -96,6 +112,7 @@ impl Binding {
             (self.permit_ref != other.permit_ref, WrongPermit),
             (self.contract_ref != other.contract_ref, WrongContract),
             (self.candidate_ref != other.candidate_ref, CandidateChanged),
+            (self.completion_ref != other.completion_ref, EvidenceChanged),
         ]
         .into_iter()
         .find_map(|(wrong, reason)| wrong.then_some(reason))
@@ -365,7 +382,18 @@ pub(crate) fn snapshot(db: &Connection) -> Result<Option<Snapshot>> {
 
 // Record only the distinct reason codes, never identifiers supplied by an
 // unrelated callback. Rejecting a callback cannot advance the public version.
-fn reject<T>(tx: Transaction<'_>, mut record: Record, reason: Rejection) -> Result<T> {
+fn reject<T>(tx: Transaction<'_>, record: Record, reason: Rejection) -> Result<T> {
+    persist_rejection(tx, record, reason)?;
+    anyhow::bail!(reason)
+}
+
+pub(crate) fn note_rejection(db: &Connection, reason: Rejection) -> Result<()> {
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    let record = inspect(&tx)?.ok_or_else(|| anyhow::anyhow!("缺失投递记录"))?;
+    persist_rejection(tx, record, reason)
+}
+
+fn persist_rejection(tx: Transaction<'_>, mut record: Record, reason: Rejection) -> Result<()> {
     if record.rejections.insert(reason) {
         tx.execute(
             "UPDATE delivery SET rejections=?1 WHERE slot=1",
@@ -373,7 +401,7 @@ fn reject<T>(tx: Transaction<'_>, mut record: Record, reason: Rejection) -> Resu
         )?;
         tx.commit()?;
     }
-    anyhow::bail!("投递归属冲突 {reason:?}")
+    Ok(())
 }
 
 pub(crate) fn register(db: &Connection, key: &Binding) -> Result<()> {

@@ -1223,7 +1223,10 @@ impl Dashboard {
                             .child(scenario("cancel", "取消", Scenario::Cancel, cx))
                             .child(scenario("timeout", "超时", Scenario::Timeout, cx))
                             .child(scenario("host-lost", "失联", Scenario::HostLost, cx))
-                            .child(scenario("mismatch", "缺证", Scenario::Mismatch, cx)),
+                            .child(scenario("mismatch", "缺证", Scenario::Mismatch, cx))
+                            .when(d.mode == Mode::B, |bar| {
+                                bar.child(scenario("resume", "恢复", Scenario::Resume, cx))
+                            }),
                     ),
                 ),
         )

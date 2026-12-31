@@ -297,7 +297,9 @@ class Completion(unittest.IsolatedAsyncioTestCase):
         self.release.set()
         for path in [self.temp / x for x in ("accepted.json", "claimed.json", "outcome.json",
                                              "wake.json", "leader.json", "bridge.jsonl")] + [
-                                                 self.vault / "written.json"]:
+                                                 self.vault / x for x in ("written.json","review-closed.json",
+                                                 "rereview-intent.json","worker-closed.json","review.patch",
+                                                 "review-units.py","rereview-closed.json")]:
             with self.subTest(path=path.name):
                 path.touch()
                 with self.assertRaises((dispatch.rack.Rejected, FileExistsError)):

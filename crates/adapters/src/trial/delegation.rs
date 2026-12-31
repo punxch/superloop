@@ -28,8 +28,17 @@ pub(super) fn handoff_usage(run: &str, handoff: &Value, writer: &Value) -> Resul
         let usage = &row["usage"];
         let input = usage["input_tokens"].as_u64().context("缺少输入计量")?;
         let output = usage["output_tokens"].as_u64().context("缺少输出计量")?;
+        let cache = |key: &str| -> Result<u64> {
+            usage
+                .get(key)
+                .map_or(Ok(0), |n| n.as_u64().context("缓存计量无效"))
+        };
         ensure!(
-            output > 0
+            input > 0
+                && output > 0
+                && cache("cache_creation_input_tokens")?
+                    .checked_add(cache("cache_read_input_tokens")?)
+                    .is_some_and(|n| n <= input)
                 && usage
                     .get("cached_input_tokens")
                     .is_none_or(|v| v.as_u64().is_some_and(|n| n <= input))
@@ -192,6 +201,12 @@ impl Lab {
         let mut ack = delivery.clone();
         ack.push(ReviewVerified);
         if self.step.is_some() {
+            host::acknowledge_sealed(
+                &self.db,
+                &self.path,
+                &leader,
+                self.step.as_ref().and_then(|s| s.activity.as_ref()),
+            )?;
             self.apply(cmd, inspect(&leader, &candidate)?, Effect::PreserveEvidence)?;
             return self.apply(review, ack, Effect::Verify);
         }

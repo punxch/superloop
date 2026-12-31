@@ -2,6 +2,16 @@ use super::*;
 use crate::trial::delivery::{self, Binding, State};
 use tempfile::TempDir;
 
+fn terminal(key: &Binding) -> (Value, Value) {
+    let run = &key.run;
+    let writer = json!({"job_id":run,"epoch":1,"operation_id":key.operation,"call_id":key.call,
+        "candidate_ref":key.candidate_ref,"permit_ref":key.permit_ref,"writer_closed":true,
+        "writer_verified":true,"exit":0,"pgid":2147483643});
+    let request = json!({"permit_ref":key.permit_ref,
+            "candidate_ref":key.candidate_ref,"invocation_id":key.invocation,"diff_ref":hash(b"patch")});
+    (request, writer)
+}
+
 fn setup(path: &Path, run: &str) -> Result<(Connection, Binding)> {
     let vault = path.join("vault");
     let source = path.join("repo/units.py");
@@ -15,7 +25,7 @@ fn setup(path: &Path, run: &str) -> Result<(Connection, Binding)> {
         "operation_id":op,"call_id":call,"epoch":1,"files":["units.py"],"dev":metadata.dev(),
         "ino":metadata.ino(),"contract_ref":contract,"baseline_ref":"base","public_ref":hash(b"check")});
     let bytes = serde_json::to_vec(&permit)?;
-    let key = Binding {
+    let mut key = Binding {
         run: run.into(),
         project_run: None,
         epoch: 1,
@@ -25,6 +35,7 @@ fn setup(path: &Path, run: &str) -> Result<(Connection, Binding)> {
         contract_ref: contract,
         candidate_ref: hash(b"units"),
         invocation: "bridge".into(),
+        completion_ref: String::new(),
     };
     write(&vault.join("permit.json"), &bytes)?;
     write(&vault.join("contract.json"), b"{}")?;
@@ -43,32 +54,35 @@ fn setup(path: &Path, run: &str) -> Result<(Connection, Binding)> {
                       CREATE TABLE trial_receipt(slot,job);",
     )?;
     delivery::setup(&db)?;
+    let (request, writer) = terminal(&key);
+    key.completion_ref = delivery::completion_ref(&request, &writer)?;
     delivery::register(&db, &key)?;
     Ok((db, key))
 }
 
 fn evidence(path: &Path, db: &Connection, key: &Binding, success: bool) -> Result<()> {
     let run = &key.run;
-    let writer = json!({"job_id":run,"epoch":1,"operation_id":key.operation,"call_id":key.call,
-        "candidate_ref":key.candidate_ref,"permit_ref":key.permit_ref,"writer_closed":true,
-        "writer_verified":true,"exit":0,"pgid":2147483643});
+    let (_, writer) = terminal(key);
     write(
         &path.join("vault/written.json"),
         &serde_json::to_vec(&writer)?,
     )?;
     let record = delivery::inspect(db)?.unwrap();
     let resumed = record.owner > 1 || record.rereview.is_some();
+    let answered = success || record.snapshot.review == Some(false);
     let actual = if resumed {
         Some(8)
-    } else if success {
+    } else if answered {
         Some(12)
     } else {
         None
     };
     let exit = if resumed {
         75
-    } else if success {
+    } else if answered {
         0
+    } else if record.snapshot.state == State::Uncertain {
+        124
     } else {
         1
     };
@@ -90,8 +104,8 @@ fn evidence(path: &Path, db: &Connection, key: &Binding, success: bool) -> Resul
     let mut result = json!({"writer":writer,"bridge":{"invocation_id":key.invocation}});
     if resumed {
         result["interrupted"] = json!(true);
-    } else if success {
-        result["review"] = json!({"accepted":true,"material":material});
+    } else if answered {
+        result["review"] = json!({"accepted":success,"material":material});
     }
     observations.push(json!({"operation_id":key.operation,"call_id":key.call,
         "action":"delegate","adapter":"delegate","reserved":200000,"started_us":1,"ended_us":2,"pgid":2147483644,
@@ -133,7 +147,9 @@ fn evidence(path: &Path, db: &Connection, key: &Binding, success: bool) -> Resul
         receipts.push(run);
     } else {
         observations.push(json!({"quarantined":true,"grant_spent":true,"retry":false}));
-        unsettled.push(&key.call);
+        if actual.is_none() {
+            unsettled.push(&key.call);
+        }
     }
     for row in &observations {
         db.execute("INSERT INTO observations VALUES(?1)", [row.to_string()])?;
@@ -227,6 +243,7 @@ fn quarantined_window_preserves_unsettled_amount_and_never_reissues_delivery() -
         State::Pending,
         State::Claimed,
         State::Delivered,
+        State::Acknowledged,
         State::Disposed,
         State::Uncertain,
     ] {
@@ -237,13 +254,17 @@ fn quarantined_window_preserves_unsettled_amount_and_never_reissues_delivery() -
         if state != State::Pending {
             delivery::claim(&db, &key, 1)?;
         }
-        if matches!(state, State::Delivered | State::Uncertain) {
+        if matches!(
+            state,
+            State::Delivered | State::Uncertain | State::Acknowledged
+        ) {
             delivery::intent(&db, &key, 1)?;
         }
         match state {
             State::Disposed => delivery::stop(&db, &key, 1, delivery::Reason::Cancelled)?,
             State::Uncertain => delivery::stop(&db, &key, 1, delivery::Reason::Uncertain)?,
             State::Delivered => delivery::delivered(&db, &key, 1)?,
+            State::Acknowledged => delivery::acknowledge(&db, &key, 1, false)?,
             _ => {}
         }
         evidence(&path, &db, &key, false)?;
@@ -276,7 +297,14 @@ fn quarantined_window_preserves_unsettled_amount_and_never_reissues_delivery() -
         let copy = out.path().canonicalize()?;
         let restored = restore(&source, "pilot", pin["sha256"].as_str().unwrap(), &copy)?;
         assert_eq!(restored["receipts"], 0);
-        assert_eq!(restored["unsettled"][&key.call], 200000);
+        assert_eq!(
+            restored["unsettled"][&key.call],
+            if state == State::Acknowledged {
+                Value::Null
+            } else {
+                json!(200000)
+            }
+        );
         assert_eq!(restored["reservations"]["J001"]["held"], 1);
         let ledger = stopped_db(
             &copy

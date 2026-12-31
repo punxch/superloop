@@ -11,6 +11,7 @@ pub enum Scenario {
     Timeout,
     HostLost,
     Mismatch,
+    Resume,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +103,12 @@ fn script(mode: Mode, scenario: Scenario) -> Vec<Event> {
             delivery: Some(DeliveryState::Claimed),
             ..event(21, 2, "主控领取本次投递", 0)
         });
+        if scenario == Resume {
+            events.push(Event {
+                delivery: Some(DeliveryState::Claimed),
+                ..event(22, 2, "监督器重启，核实复核未启动，重新领取", 0)
+            });
+        }
         events.push(Event {
             delivery: Some(DeliveryState::Delivered),
             ..event(23, 3, "唤醒只读主控，复核材料已送达", 264)
@@ -150,6 +157,11 @@ impl Demo {
     }
 
     pub fn select(&mut self, mode: Mode, scenario: Scenario) {
+        let scenario = if mode == Mode::A && scenario == Scenario::Resume {
+            Scenario::Success
+        } else {
+            scenario
+        };
         self.events = script(mode, scenario);
         self.mode = mode;
         self.scenario = scenario;
@@ -197,7 +209,7 @@ impl Demo {
                     DeliveryState::Delivered => 4,
                     DeliveryState::Acknowledged => 5,
                     _ => 1,
-                },
+                } + u64::from(self.scenario == Scenario::Resume && self.seconds() >= 22),
                 review: (state == DeliveryState::Acknowledged).then_some(true),
                 reason: match state {
                     DeliveryState::Disposed => Some(DeliveryReason::Cancelled),
@@ -299,6 +311,25 @@ mod tests {
             assert_eq!(demo.snapshot().delivery.unwrap().state, state);
             assert_eq!(demo.snapshot().status, Status::Busy);
         }
+    }
+
+    #[test]
+    fn restart_reclaims_without_a_second_author_or_early_receipt() {
+        let mut demo = Demo::new(Mode::B, Scenario::Resume);
+        demo.seek(21);
+        let before = demo.tokens(None);
+        assert_eq!(demo.snapshot().delivery.unwrap().version, 2);
+        demo.seek(22);
+        let claimed = demo.snapshot().delivery.unwrap();
+        assert_eq!(claimed.state, DeliveryState::Claimed);
+        assert_eq!(claimed.version, 3);
+        assert_eq!(demo.tokens(None), before);
+        demo.seek(29);
+        assert_eq!(demo.snapshot().status, Status::Busy);
+        assert_eq!(demo.snapshot().delivery.unwrap().review, Some(true));
+        demo.seek(demo.duration());
+        assert_eq!(demo.snapshot().status, Status::Done);
+        assert_eq!(demo.tokens(Some(2)), 1461);
     }
 
     #[test]

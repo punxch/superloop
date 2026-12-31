@@ -26,6 +26,17 @@ enum Stage {
 }
 
 impl Failure {
+    pub(super) fn reason(&self) -> delivery::Reason {
+        use delivery::Reason;
+        match self.stage {
+            Stage::NoDiff | Stage::WorkerNoChange => Reason::NoChange,
+            Stage::BridgeTimeoutBeforeWorker | Stage::WorkerInterrupted | Stage::WorkerTimeout => {
+                Reason::AuthorFailed
+            }
+            Stage::WrittenTimeout | Stage::Unknown => Reason::Uncertain,
+        }
+    }
+
     pub(super) fn actual(&self) -> Option<u64> {
         match self.stage {
             Stage::NoDiff | Stage::BridgeTimeoutBeforeWorker => self.leader_tokens,
@@ -136,6 +147,35 @@ fn no_worker_evidence(vault: &Path) -> bool {
 
 pub(super) fn validate_fresh_permit(lab: &Lab) -> Result<String> {
     let vault = lab.path.join("vault");
+    if lab.step.is_some() {
+        for role in ["sender", "editor", "worker", "review", "rereview"] {
+            ensure!(
+                absent(
+                    &vault,
+                    &[
+                        &format!("{role}-intent.json"),
+                        &format!("{role}-closed.json")
+                    ]
+                ),
+                "孤立角色记录"
+            );
+        }
+        ensure!(absent(
+            &vault,
+            &[
+                "owner.lock",
+                "dispatch-start.json",
+                "delegate-started.json",
+                "review.patch",
+                "review-units.py",
+                "handoff.json",
+                "handoff-ready",
+                "review-allow.json",
+                "handoff-denied",
+                "execution-timeout"
+            ]
+        ));
+    }
     ensure!(
         fs::symlink_metadata(&vault)?.is_dir()
             && no_worker_evidence(&vault)

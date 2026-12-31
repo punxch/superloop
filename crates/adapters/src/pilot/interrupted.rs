@@ -210,6 +210,7 @@ fn handoff(src: &Path, live: bool, call: &Value, evidence: &Value) -> Result<()>
     }
     ensure!(
         read(&vault.join("used"))? == key.permit_ref.as_bytes()
+            && crate::trial::delivery::completion_ref(&request, &writer)? == key.completion_ref
             && hash(&read(&vault.join("contract.json"))?) == key.contract_ref
             && hash(&read(&src.join("repo/check.py"))?) == evidence["contract"]["public_ref"]
             && hash(&read(&src.join("repo/units.py"))?) == key.candidate_ref
@@ -319,6 +320,21 @@ fn failed(
         );
         None
     };
+    let closed = if !direct && let Some(history) = evidence.get("completion_delivery") {
+        let record = crate::trial::delivery::from_archive(history)?;
+        match last["exit"].as_i64() {
+            Some(0) => {
+                record.snapshot.review == Some(false)
+                    && last["result"]["review"]["accepted"] == false
+                    && last["actual"].is_u64()
+            }
+            Some(124 | 75 | -1) => record.snapshot.review.is_none(),
+            Some(1) => true,
+            _ => false,
+        }
+    } else {
+        last["exit"] == 1
+    };
     ensure!(
         marker["quarantined"] == true
             && marker["retry"] == false
@@ -326,7 +342,7 @@ fn failed(
             && evidence["proofs"] == json!([])
             && evidence["trial_receipts"] == json!([])
             && evidence["state"]["success"] == false
-            && last["exit"] == 1,
+            && closed,
         "中断与调用记录不一致"
     );
     if !direct && available(&src.join("vault/written.json"))? {

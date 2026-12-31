@@ -4,6 +4,21 @@ const NO_DIFF: &str = "CVhn7ZV9uai";
 const TIMEOUT: &str = "Cr6vL6CpWdN";
 
 #[test]
+fn resumed_review_cannot_reset_an_expired_or_nearly_spent_budget() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = dir.path().join("vault");
+    fs::create_dir(&vault)?;
+    let permit = vault.join("permit.json");
+    for left in [0, 15, 25] {
+        fs::write(&permit, json!({"expires":now()/1_000_000+left}).to_string())?;
+        assert!(review_seconds(dir.path()).is_err());
+    }
+    fs::write(&permit, json!({"expires":now()/1_000_000+60}).to_string())?;
+    assert!((26..=60).contains(&review_seconds(dir.path())?));
+    Ok(())
+}
+
+#[test]
 fn project_cancel_reaps_silent_scope_before_returning_the_slot() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let runs = temp.path().canonicalize()?;

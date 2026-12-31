@@ -10,6 +10,7 @@ pub(super) use failure::delegation_closed;
 mod handoff;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use handoff::offline;
+pub(super) use handoff::{acknowledge_sealed, writer_handoff};
 mod review;
 pub(super) use review::host_review;
 pub(super) mod reconcile;
@@ -63,6 +64,29 @@ fn read(mut f: File) -> Result<Vec<u8>> {
     Ok(b)
 }
 
+pub(super) fn review_seconds(path: &Path) -> Result<u64> {
+    let permit = failure::record(&path.join("vault/permit.json"))?;
+    let remaining = permit["expires"]
+        .as_u64()
+        .context("无原始时限")?
+        .saturating_sub(now() / 1_000_000);
+    ensure!(remaining > 25, "复核与收尾时间不足");
+    Ok(remaining.min(210))
+}
+
+pub(super) fn cancelled_at(path: &Path, project_run: Option<&str>) -> Result<bool> {
+    let runs = path.parent().context("缺少运行目录")?;
+    let parent = project_run.unwrap_or(
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .context("运行编号")?,
+    );
+    ensure!(project_run.is_none() || superloop_contracts::desk::identifier(parent));
+    Ok(runs.join(format!(".cancel-{parent}")).try_exists()?
+        || runs.join(parent).join("vault/cancel").try_exists()?
+        || path.join("vault/cancel").try_exists()?)
+}
+
 pub(super) fn run(
     path: &Path,
     script: &Path,
@@ -94,16 +118,7 @@ pub(super) fn run(
         if !supervised {
             return Ok(false);
         }
-        let runs = path.parent().context("缺少运行目录")?;
-        let parent = project_run.unwrap_or(
-            path.file_name()
-                .and_then(|s| s.to_str())
-                .context("运行编号")?,
-        );
-        ensure!(project_run.is_none() || superloop_contracts::desk::identifier(parent));
-        Ok(runs.join(format!(".cancel-{parent}")).try_exists()?
-            || runs.join(parent).join("vault/cancel").try_exists()?
-            || path.join("vault/cancel").try_exists()?)
+        cancelled_at(path, project_run)
     };
     let gate = if supervised {
         let gate = File::open(path.parent().context("缺少运行目录")?)?;
@@ -332,11 +347,22 @@ impl Lab {
             reserve == 0 || matches!(self.state.phase, Phase::Running | Phase::Reviewing),
             "已停用模型"
         );
-        ensure!(self.db.execute("INSERT INTO calls(operation,call,role,reserved,start) SELECT ?1,?2,?3,?4,?5 WHERE (SELECT coalesce(sum(coalesce(actual,reserved)),0) FROM calls)+?4<=500000",params![operation,call,action,i64::try_from(reserve)?,i64::try_from(start)?])?==1,"额度不足");
         let delegate = script == "delegate" && action == "delegate";
-        let permit = delegate
-            .then(|| failure::validate_fresh_permit(self).ok())
-            .flatten();
+        let review_limit = if action == "rereview" && self.state.mode == Some(Mode::B) {
+            Some(review_seconds(&self.path)?)
+        } else {
+            None
+        };
+        ensure!(self.db.execute("INSERT INTO calls(operation,call,role,reserved,start) SELECT ?1,?2,?3,?4,?5 WHERE (SELECT coalesce(sum(coalesce(actual,reserved)),0) FROM calls)+?4<=500000",params![operation,call,action,i64::try_from(reserve)?,i64::try_from(start)?])?==1,"额度不足");
+        // Orphan evidence can represent an earlier paid attempt. Fence the
+        // reservation even when we refuse to launch its replacement.
+        let permit = if delegate && self.step.is_some() {
+            Some(failure::validate_fresh_permit(self)?)
+        } else {
+            delegate
+                .then(|| failure::validate_fresh_permit(self).ok())
+                .flatten()
+        };
         eprintln!("{} {script} {action}", call);
         if self.step.is_some()
             && matches!(
@@ -382,7 +408,7 @@ impl Lab {
             if action == "delegate" {
                 385
             } else if reserve > 0 {
-                210
+                review_limit.unwrap_or(210)
             } else if verifying {
                 30 + self.step.as_ref().unwrap().delay()
             } else {
@@ -426,6 +452,9 @@ impl Lab {
                     .context("用量溢出")?;
                 ensure!(sum > 0);
                 if action == "delegate" {
+                    if let Some(control) = controller.as_ref() {
+                        control.check_reply(&body)?;
+                    }
                     if self.step.is_some() {
                         ensure!(
                             self.threads.insert(review_thread(&body)?.into()),
@@ -488,7 +517,7 @@ impl Lab {
                 recorder.failed_usage(tokens);
             }
             if let Some(control) = &controller {
-                control.failed(body["stage"].as_str())?;
+                control.failed(failure.as_ref())?;
             }
             anyhow::bail!("delegate 退出 {code} 阶段 {}", body["stage"]);
         }
@@ -518,7 +547,7 @@ impl Lab {
             );
             body["host_call"] = json!(call);
         }
-        let confirmation = controller.as_mut().map(|control| control.confirm(&body));
+        let confirmation = controller.as_mut().map(|control| control.receive(&body));
         if let Some(activity) = &activity
             && reserve > 0
             && let Some(tokens) = actual
