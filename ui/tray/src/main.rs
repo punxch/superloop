@@ -1,3 +1,5 @@
+mod demo;
+mod feed;
 mod monitor;
 mod status_item;
 mod view;
@@ -9,7 +11,11 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 gpui_kit::actions!(superloop, [Dismiss, QuitTray]);
 
 fn main() {
-    let root = monitor::installation().expect("请在 Superloop 安装目录中打开托盘应用");
+    #[cfg(feature = "visual-tests")]
+    if std::env::args_os().any(|arg| arg == "--gallery") {
+        return view::visual::run();
+    }
+    let demo = std::env::args_os().any(|arg| arg == "--demo");
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .with_quit_mode(QuitMode::Explicit)
@@ -28,26 +34,34 @@ fn main() {
                 }
             });
             let (tx, rx) = async_channel::bounded(1);
+            if demo {
+                tx.try_send(None).expect("empty panel channel");
+            }
             let tray = status_item::Tray::install(tx);
-            let current = Rc::new(RefCell::new(Snapshot::load(&root)));
-            tray.update(current.borrow().status);
-            let snapshot = current.clone();
+            let current = Rc::new(RefCell::new(feed::Feed::new(demo, move |s| tray.update(s))));
+            let poller = current.clone();
 
             cx.spawn(async move |cx| {
                 loop {
+                    // Permission prompts and a sleeping external drive can block open(2).
+                    // Do not issue any filesystem requests for an offline launch.
+                    let generation = poller.borrow().read_generation();
+                    if let Some(generation) = generation {
+                        let next = cx
+                            .background_executor()
+                            .spawn(async {
+                                monitor::installation()
+                                    .map(|root| Snapshot::load(&root))
+                                    .unwrap_or_default()
+                            })
+                            .await;
+                        if poller.borrow_mut().publish(generation, next) {
+                            cx.update(|cx| cx.refresh_windows());
+                        }
+                    }
                     cx.background_executor()
                         .timer(Duration::from_millis(800))
                         .await;
-                    let path = root.clone();
-                    let next = cx
-                        .background_executor()
-                        .spawn(async move { Snapshot::load(&path) })
-                        .await;
-                    if *snapshot.borrow() != next {
-                        tray.update(next.status);
-                        *snapshot.borrow_mut() = next;
-                        cx.update(|cx| cx.refresh_windows());
-                    }
                 }
             })
             .detach();
@@ -69,9 +83,9 @@ fn main() {
                         cx.activate(true);
                         let snapshot = current.clone();
                         Some(gpui_kit::open_window(
-                            status_item::panel(anchor),
+                            status_item::panel(anchor, cx),
                             cx,
-                            move |_, cx| cx.new(|_| view::Dashboard::new(snapshot)),
+                            move |_, cx| cx.new(|cx| view::Dashboard::new(snapshot, cx)),
                         ))
                     });
                     if let Some(task) = open

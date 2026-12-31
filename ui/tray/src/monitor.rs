@@ -19,6 +19,7 @@ pub enum Mode {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Status {
+    Loading,
     Ready,
     Waiting,
     Busy,
@@ -36,6 +37,7 @@ pub enum Status {
 impl Status {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Loading => "读取中",
             Self::Ready => "就绪 · 未启动",
             Self::Waiting => "等待任务",
             Self::Busy => "执行中",

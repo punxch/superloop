@@ -17,6 +17,9 @@ pub struct Anchor {
     height: f32,
 }
 
+const WIDTH: f32 = 872.;
+const HEIGHT: f32 = 730.;
+
 impl Anchor {
     fn from_button(button: &NSStatusBarButton) -> Option<Self> {
         let bar = button.window()?;
@@ -28,8 +31,8 @@ impl Anchor {
             .objectForKey(ns_string!("NSScreenNumber"))?;
         // SAFETY: AppKit defines NSScreenNumber as an NSNumber containing CGDirectDisplayID.
         let id: u32 = unsafe { msg_send![&*number, unsignedIntValue] };
-        let width = (visible.size.width - 24.).clamp(320., 448.);
-        let height = (visible.size.height - 24.).clamp(320., 680.);
+        let width = (visible.size.width - 24.).clamp(320., WIDTH.into());
+        let height = (visible.size.height - 24.).clamp(320., HEIGHT.into());
         let center = bar.frame().origin.x + bar.frame().size.width / 2.;
         let left = visible.origin.x + 12.;
         let right = (visible.origin.x + visible.size.width - width - 12.).max(left);
@@ -44,7 +47,7 @@ impl Anchor {
     }
 }
 
-pub fn panel(anchor: Option<Anchor>) -> WindowOptions {
+pub fn panel(anchor: Option<Anchor>, cx: &gpui_kit::App) -> WindowOptions {
     let mut options = WindowOptions {
         is_resizable: false,
         is_minimizable: false,
@@ -62,7 +65,7 @@ pub fn panel(anchor: Option<Anchor>) -> WindowOptions {
             size(px(anchor.width), px(anchor.height)),
         )
     } else {
-        Bounds::new(point(px(100.), px(64.)), size(px(448.), px(660.)))
+        Bounds::centered(None, size(px(WIDTH), px(HEIGHT)), cx)
     };
     options.window_bounds = Some(WindowBounds::Windowed(bounds));
     options
@@ -112,15 +115,19 @@ impl Tray {
         }
     }
 
-    pub fn update(&self, status: Status) {
+    pub fn update(&self, status: Option<Status>) {
         let symbol = match status {
-            Status::Busy => "arrow.triangle.2.circlepath.circle.fill",
-            Status::Blocked | Status::Unknown => "exclamationmark.triangle",
-            Status::Done => "checkmark.circle",
-            Status::Paused | Status::Stopped => "pause.circle",
+            None => "play.circle",
+            Some(Status::Busy) => "arrow.triangle.2.circlepath.circle.fill",
+            Some(Status::Blocked | Status::Unknown) => "exclamationmark.triangle",
+            Some(Status::Done) => "checkmark.circle",
+            Some(Status::Paused | Status::Stopped) => "pause.circle",
             _ => "arrow.triangle.2.circlepath",
         };
-        let tip = NSString::from_str(&format!("Superloop · {}", status.label()));
+        let tip = NSString::from_str(&format!(
+            "Superloop · {}",
+            status.map_or("离线演示", Status::label)
+        ));
         self.button.setToolTip(Some(&tip));
         let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
             &NSString::from_str(symbol),

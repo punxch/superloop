@@ -30,7 +30,7 @@ def package():
     if not (RELEASE / "superloop").is_file():
         raise SystemExit("请先安装同版本的 Superloop 命令行程序")
     dest = RELEASE / "Superloop.app"
-    archive = RELEASE.parent / f"superloop-tray-{VERSION}-macos-arm64.zip"
+    archive = RELEASE.parent / f"superloop-tray-{VERSION}-r2-macos-arm64.zip"
     digest = archive.with_suffix(".zip.sha256")
     if any(os.path.lexists(p) for p in (dest, archive, digest)):
         raise SystemExit("目标位置已有同版托盘应用或存档，保留原件")
@@ -48,7 +48,7 @@ def package():
         info = dict(CFBundleName="Superloop", CFBundleDisplayName="Superloop", CFBundlePackageType="APPL",
                     CFBundleExecutable=binary.name, CFBundleIdentifier="app.superloop.tray",
                     CFBundleIconFile="Superloop.icns", CFBundleInfoDictionaryVersion="6.0",
-                    CFBundleShortVersionString=VERSION.split("+")[0], CFBundleVersion="327.4.4",
+                    CFBundleShortVersionString=VERSION.split("+")[0], CFBundleVersion="327.4.5",
                     LSUIElement=True, LSMinimumSystemVersion="14.0", NSHighResolutionCapable=True,
                     NSPrincipalClass="NSApplication", CFBundleDevelopmentRegion="zh_CN")
         (contents / "Info.plist").write_bytes(plistlib.dumps(info))
