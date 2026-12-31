@@ -2,7 +2,17 @@
 
 [设计目录](README.md) · [委派规格](28-delegation-spec.md) · [验收口径 #17](https://github.com/punxch/superloop/issues/17) · [跨层验证 #29](https://github.com/punxch/superloop/issues/29)
 
-审查基线为 `b4898de`，范围包括本轮全部提交。工作区离线回归共 306 项通过。[#17](https://github.com/punxch/superloop/issues/17) 要求的各工单首次准备时间、完整重试次数和累计活动秒数没有逐项留存，正式验收判定为**证据不足**。本次没有使用真实模型运行 Superloop 任务，没有启动后台、打开托盘窗口、安装、切换版本或写回工程。[#30](https://github.com/punxch/superloop/issues/30) 保持未执行。
+审查基线为 `b4898de`，范围包括本轮全部提交。工作区离线回归共 306 项通过。[#17](https://github.com/punxch/superloop/issues/17) 要求的各工单首次准备时间、完整重试次数和累计活动秒数没有逐项留存，正式验收判定为**证据不足**。本次没有使用真实模型运行 Superloop 任务，没有启动后台、打开托盘窗口、安装、切换版本或写回工程。[#30](https://github.com/punxch/superloop/issues/30) 保持未执行。上述结论属于 2026-12-31 审查轮次；2027-01-01 的逐单限时离线验收与补强见下节。
+
+## 2027-01-01 逐单限时离线验收
+
+- 按 [Spec #17](https://github.com/punxch/superloop/issues/17) 对 #18–#29 逐单从认领/首次准备起连续计时，含等待普通终端复测、失败定位、补测与结果汇总；各单累计 41–581 秒，均低于 1,800 秒。新增开发模型调用、实际 token 与未决预留均为 0。逐单证据、首试与未覆盖项见各工单评论（[#24](https://github.com/punxch/superloop/issues/24#issuecomment-8261850572)、[#25](https://github.com/punxch/superloop/issues/25#issuecomment-8261892330)、[#26](https://github.com/punxch/superloop/issues/26#issuecomment-8261915578)、[#27](https://github.com/punxch/superloop/issues/27#issuecomment-8261938289)、[#28](https://github.com/punxch/superloop/issues/28#issuecomment-8261967290)、[#29](https://github.com/punxch/superloop/issues/29#issuecomment-8261994433) 及其余各单评论）。
+- **补强（#23，提交 `f392bca`）**：`tests/pilot/test_scoped_runtime.py` 新增 `test_cleanup_time_keeps_counting_against_the_shared_deadline`（安全收尾继续扣减同一时限并停派）与 `test_rereview_cannot_reset_the_original_deadline`（补审新窗口沿用 `min(原时限, 当前+205 秒)`）；`crates/adapters/src/desk/pilot.rs` 新增 `window_switch_cannot_reset_the_execution_budget`（换窗被拒、重启后 `launches` 预算与执行位保持）。用例规模更新为 Rust 146 项、Python 139 项。
+- **测试夹具修正（#24，提交 `71a0d8f`）**：`trial::restart::pending::offline::sealed_pilot_reverification_is_bound_to_the_original_observation` 首次在普通终端失败（`旧监督器仍在运行 / lock acquisition failed`）。原因是用例内 `confirm_review` 使夹具持有 `vault/owner.lock` 独占租约，随后直接 `resume_at` 模拟重启被该租约拒绝；产品行为正确（旧监督器存活应拒绝接管）。修正为取出 `generation` 后先 `drop(lab)` 释放归属锁再 `resume_at`，后续计数从重新打开的 `vault/supervisor.sqlite3` 查询；复测 1 passed / 4.09 秒，首试失败记录保留。
+- **宿主沙箱限制的 scoped 用例复测**：宿主禁止嵌套 `sandbox-exec`（退出 71）的 9 项全部在普通终端复测通过：`desk::scoped_tests::scoped_supervisor_publishes_a_receipt_only_after_independent_checks`（1 passed / 16.81 秒）、`trial::host::handoff::offline::scoped_transport_only_reviews_a_supervisor_claimed_candidate`（1 passed / 3.22 秒）、`trial::restart::pending::offline` 11 项（首跑 10 passed / 1 failed，修正测试夹具后该 1 项复测通过）。
+- **归档回放**：本机 `archive/` 存在时，默认忽略的归档用例以 `-- --ignored` 跑通：适配器库 12 项（phase3-24d 3、phase3-25 7、phase3-25-bridge/closure 2）、`reliability` 3 项（phase3-26）。
+- **首试与失败记录**：#18 首次在宿主沙箱内因 `sandbox-exec` 退出 71（环境限制，普通终端通过）；#23 新增的 `test_rereview_cannot_reset_the_original_deadline` 首试因夹具重复写 `review-allow.json` 报 `FileExistsError`，改单次写入后通过；#24 上述夹具租约失败；其余检查首试通过。
+- **未覆盖项不变**：真实模型运行、实际进程守护下的整窗故障切换、真实安装包回退、界面绘制效果与真实模型工具限制不在离线范围；#30 未授权、未执行。全部验收仅在临时目录、离线替身与本地进程内进行，保留单执行位，未启动后台服务、未打开托盘窗口、未切换版本、未写回工程。
 
 ## 覆盖与证据
 
@@ -57,4 +67,4 @@
 - 暂停和下步换人只记录后续分工：B 模式当前步骤继续完成并通过验收，之后才在暂停点换人；用例为 `paused_scoped_b_keeps_the_active_attempt_and_only_changes_the_next_step`。
 - 新增真实子进程故障样例：存活持有者存在时恢复被拒且不新增调用，持有者被 SIGKILL 后归属锁由系统释放并可重新取得租约。
 
-当前会话复测（未改变用例定义）：核心 12、应用 2、适配器集成 6、Python 137、Node 8、托盘 14（Rust 1.100.0）、隐私钩子 8 通过。Rust 适配器库 101 通过、12 忽略；9 项（原 8 项及新增的整链路补审恢复用例）因当前宿主禁止嵌套 `sandbox-exec`（退出 71）无法在本会话执行，须在普通终端与其余 Rust 用例一并复测（当前工作区合计 145 项 Rust 用例）。开发模型调用仍为零。
+当前会话复测（未改变用例定义）：核心 12、应用 2、适配器集成 6、Python 137、Node 8、托盘 14（Rust 1.100.0）、隐私钩子 8 通过。Rust 适配器库 101 通过、12 忽略；9 项（原 8 项及新增的整链路补审恢复用例）因当前宿主禁止嵌套 `sandbox-exec`（退出 71）无法在本会话执行，须在普通终端与其余 Rust 用例一并复测（当前工作区合计 145 项 Rust 用例）。开发模型调用仍为零。上述 9 项与默认忽略的归档回放已在 2027-01-01 验收中分别经普通终端与 `-- --ignored` 复测通过，见上节。

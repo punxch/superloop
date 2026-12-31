@@ -6,6 +6,8 @@
 
 **2026-12-31，[默认安装切换至 `v0.3.27+4.4`](design/27-pilot-release.md)，尚未启动收件。** 五类登记临时工程和内置样本沿用既有试用范围。0.3.27 保留作只读回退。`v0.3.27+3`（`56044a4`）保留作历史对照，原 +4 不采用。
 
+**2027-01-01，[单执行位 B 委派 #18–#29](design/29-delegation-offline.md) 已逐单完成限时离线验收并关闭。** 12 张单各按 #17 连续计时（累计 41–581 秒不等，均低于 1,800 秒），新增开发模型调用为零；期间补强 3 项断言并修正 1 处测试夹具。需在普通终端执行的 scoped 用例已复测通过，归档回放用 `-- --ignored` 跑通。[#30 真实单任务](https://github.com/punxch/superloop/issues/30)仍待另行授权，默认范围不变。
+
 [两时段配对验收](design/13-pilot-paired.md)保留原未通过结论。+4.1 首试 10/10，两个正常窗口均恢复回退，+3 首试 9/10，一个窗口隔离。按[修订后的 Spec #17](https://github.com/punxch/superloop/issues/17)单独判定试用资格。[离线验证](design/14-pilot-quarantine.md)中，原包只能恢复既有可信备份。修复构建已在收件中断和模拟 A、B 作者写入中断后恢复故障窗口并只读回退。仅在独立、可隔离的临时副本上试用，不依赖该窗口持续可用。
 
 [作者写入修复与五轮复测](design/12-pilot-writer-recovery.md)覆盖 105 次真实尝试。+4.1 交付 52/52，+3 交付 52/53。25 对 B 合计节省 500,832 token（19.28%），耗时缩短 9.80%。第四轮 +3 首试失败，该隔离窗口仍保留。
@@ -52,7 +54,7 @@
 |---|---|
 | 暂缓的长期验证 | [#3 H06 单窗连续至少两小时](https://github.com/punxch/superloop/issues/3) · [#4 跨多日运行](https://github.com/punxch/superloop/issues/4)。日常短测仅验证局部行为，不能拼接为长期通过证据。 |
 | 单执行位离线验证 | [#5 并发与隔离](https://github.com/punxch/superloop/issues/5) · [两窗结果与覆盖边界](design/16-pilot-concurrency.md) |
-| 单执行位 B 委派 | [#18–#29 离线实施与复核](design/29-delegation-offline.md)按[委派规格](design/28-delegation-spec.md)落地；正式验收仍缺完整计时证据，保持未关闭。[#30 真实单任务](https://github.com/punxch/superloop/issues/30)待另行授权，默认范围不变。 |
+| 单执行位 B 委派 | [#18–#29 离线实施与复核](design/29-delegation-offline.md)按[委派规格](design/28-delegation-spec.md)落地；2027-01-01 已逐单完成限时离线验收并关闭（计时、补强与首试记录见各工单评论）。[#30 真实单任务](https://github.com/punxch/superloop/issues/30)待另行授权，默认范围不变。 |
 | 历史数据离线验证 | [#6 跨格式迁移](https://github.com/punxch/superloop/issues/6) · [格式差异、故障记录与回退范围](design/17-pilot-migration.md) |
 | WorkBuddy 权限隔离 | [#7 离线验证与交接](design/18-workbuddy-isolation.md#当前状态与交接)已覆盖受限收件、重启、交接、分区和共同回退。[内置卷安装器与启动器](design/18-workbuddy-isolation.md#正式安装器与受信启动器离线验收)已离线验证双身份权限与失败撤回。[服务账户与管理端预检](design/18-workbuddy-isolation.md#服务账户与受信管理端专项权限核验准备)发现开发环境路径可写。系统身份、安装部署、[真实进程权限和控制接口](https://github.com/punxch/superloop/issues/7)待专项授权。[独立进度节点](design/07-contracts.md#内置卷安装与独立进度接口)继续暂缓。 |
 | WorkBuddy 派单与查单 | [#8 离线回放](design/19-workbuddy-orders.md)已完成。[实际桌面新派、换会话查单与回读](https://github.com/punxch/superloop/issues/8)待 #7 通过并获专项授权。 |

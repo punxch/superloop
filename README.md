@@ -30,7 +30,7 @@ Superloop 在本机调度 AI 开发任务。监督器把请求写入 SQLite 队�
 
 [工单 #15 的可选执行器离线预检](design/26-executor-preflight.md)用两种模拟格式回放同一批执行记录，核对核心决策、授权和独立验收。Claude Code 等实际执行器未接入，A、B 的可用范围不变。
 
-[工单 #18–#29 的单执行位委派离线复核](design/29-delegation-offline.md)记录了串行启动与取消、持久化完成投递、按证据恢复和托盘只读快照的实现与回归结果。正式验收仍缺完整计时证据，[工单 #30](https://github.com/punxch/superloop/issues/30)保持未授权，默认安装、试用范围与后台状态不变。
+[工单 #18–#29 的单执行位委派离线复核](design/29-delegation-offline.md)记录了串行启动与取消、持久化完成投递、按证据恢复和托盘只读快照的实现与回归结果。2027-01-01 #18–#29 已逐单完成限时离线验收并关闭（计时、补强与首试记录见各工单评论及设计文档）。[工单 #30](https://github.com/punxch/superloop/issues/30)保持未授权，默认安装、试用范围与后台状态不变。
 
 [路线图](ROADMAP.md) · [设计目录](design/README.md) · [术语表](GLOSSARY.md) · [试用指南](packaging/GUIDE.md)
 
