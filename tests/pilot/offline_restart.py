@@ -36,6 +36,7 @@ class Restart(Trial):
         for name in ("bootstrap", "registry", "authority", "vault", "proof"):
             (self.root / name).mkdir()
         # This separate test bootstrap stands in for an administrator-provisioned launcher.
+        put(self.root / "bootstrap/protected_fs.py", self.files[Path("protected_fs.py")])
         for name in ("protected_store.py", "restart_fixture.py"):
             put(self.root / "bootstrap" / name, (HERE / name).read_bytes())
 

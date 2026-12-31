@@ -52,6 +52,7 @@ class Trial:
         self.files = CURRENT.files(ROOT, package.ASSETS)
         self.files[CONFIG] = b'{"window":"fixture","service":false,"execution":false}\n'
         self.files[Path("protected_store.py")] = (HERE / "protected_store.py").read_bytes()
+        self.files[Path("protected_fs.py")] = (ROOT / "packaging/protected_fs.py").read_bytes()
         for marker in ("project", "marker", "queue"):
             self.files[Path(marker)] = os.urandom(32)
         self.pins = {name: (0o500 if name == package.BIN else 0o400, sha256(data).digest())
