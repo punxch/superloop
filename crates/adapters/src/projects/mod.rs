@@ -109,7 +109,8 @@ fn author(
                 request["project_run"] = json!(q.run);
             }
         }
-        let row = crate::trial::run_step(request, tx).with_context(|| pilot::FailedComponent {
+        let row = crate::trial::run_observed(request, tx, queue.and_then(|q| q.activity.clone()))
+            .with_context(|| pilot::FailedComponent {
             batch: job.into(),
             step,
             completed: json!(results),

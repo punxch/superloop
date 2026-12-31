@@ -132,3 +132,5 @@ impl Replay {
 pub mod trial;
 
 pub mod desk;
+
+pub mod monitor;

@@ -26,6 +26,7 @@ struct Settings {
 
 pub(super) struct Step {
     spec: Spec,
+    pub(super) activity: Option<activity::Recorder>,
     send: Sender<Value>,
 }
 
@@ -33,6 +34,7 @@ impl Step {
     pub(super) fn from_value(spec: Value, send: Sender<Value>) -> Result<Self> {
         Ok(Self {
             spec: serde_json::from_value(spec)?,
+            activity: None,
             send,
         })
     }
@@ -57,6 +59,14 @@ impl Step {
 
 /// Run one isolated attempt. The desk holds the execution slot and owns the queue.
 pub fn run_step(spec: Value, send: Sender<Value>) -> Result<Value> {
+    run_observed(spec, send, None)
+}
+
+pub(crate) fn run_observed(
+    spec: Value,
+    send: Sender<Value>,
+    activity: Option<activity::Recorder>,
+) -> Result<Value> {
     let spec: Spec = serde_json::from_value(spec)?;
     ensure!(
         !spec.run.is_empty()
@@ -81,7 +91,15 @@ pub fn run_step(spec: Value, send: Sender<Value>) -> Result<Value> {
     fs::create_dir(&path)?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
     let mode = spec.mode;
-    let mut lab = Lab::setup(root, path, Some(Step { spec, send }))?;
+    let mut lab = Lab::setup(
+        root,
+        path,
+        Some(Step {
+            spec,
+            send,
+            activity,
+        }),
+    )?;
     let result = lab
         .preflight()
         .and_then(|_| lab.produce(mode))

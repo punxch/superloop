@@ -1,4 +1,5 @@
 mod pilot;
+use crate::trial::activity::Recorder;
 mod store;
 use anyhow::{Context, Result, ensure};
 pub(crate) use pilot::{pilot_card, serve_pilot};
@@ -357,8 +358,9 @@ fn drive(store: &mut Store, dir: &Path, mut inbox: Inbox) -> Result<()> {
     if pilot.is_none() {
         ensure!(watch[0].1 != Path::new("/Volumes").metadata()?.dev());
     }
-    let publish_card = |s: &Store, open| match pilot {
-        Some(_) => pilot::publish(s, dir, open),
+    let mut activity: Option<Recorder> = None;
+    let publish_card = |s: &Store, open, trace: Option<&Recorder>| match pilot {
+        Some(_) => pilot::publish(s, dir, open, trace),
         None => publish(s, dir, open),
     };
     let mut worker: Option<Worker> = None;
@@ -370,7 +372,7 @@ fn drive(store: &mut Store, dir: &Path, mut inbox: Inbox) -> Result<()> {
     }
     let mut failure = None;
     let mut closing = pilot.is_some() && dir.join("STOP").try_exists()?;
-    publish_card(store, !closing)?;
+    publish_card(store, !closing, activity.as_ref())?;
     eprintln!(
         "OPEN {} pid={} {}",
         store.window,
@@ -391,21 +393,23 @@ fn drive(store: &mut Store, dir: &Path, mut inbox: Inbox) -> Result<()> {
             }
             if !closing && (failure.is_some() || dir.join("STOP").try_exists()?) {
                 closing = true;
-                publish_card(store, false)?;
+                publish_card(store, false, activity.as_ref())?;
             }
         } else {
             closing = dir.join("STOP").exists() || start.elapsed() > Duration::from_secs(2700);
         }
         if !closing
             && !store.book.frozen
-            && let Err(error) = inbox.scan(store, &inbox_path, dir, |s| publish_card(s, true))
+            && let Err(error) = inbox.scan(store, &inbox_path, dir, |s| {
+                publish_card(s, true, activity.as_ref())
+            })
         {
             if pilot.is_none() || worker.is_none() {
                 return Err(error);
             }
             failure = Some(error);
             closing = true;
-            publish_card(store, false)?;
+            publish_card(store, false, activity.as_ref())?;
         }
         if let Some(f) = &store.book.active
             && store.book.jobs[&f.job].state.cancelled
@@ -438,7 +442,7 @@ fn drive(store: &mut Store, dir: &Path, mut inbox: Inbox) -> Result<()> {
             }
             eprintln!("{} {:?}", field(&event, "run")?, phase);
             store.commit("progress", event, next)?;
-            publish_card(store, !closing)?;
+            publish_card(store, !closing, activity.as_ref())?;
         }
         if done {
             let mut next = store.book.clone();
@@ -472,8 +476,11 @@ fn drive(store: &mut Store, dir: &Path, mut inbox: Inbox) -> Result<()> {
             };
             next.parents(&inbox.ready(&next));
             eprintln!("finish {detail}");
+            if let Some(a) = &activity {
+                a.finish();
+            }
             store.commit("finish", detail, next)?;
-            publish_card(store, !closing)?;
+            publish_card(store, !closing, activity.as_ref())?;
         }
         if worker.is_none() {
             if closing || store.book.frozen {
@@ -490,23 +497,35 @@ fn drive(store: &mut Store, dir: &Path, mut inbox: Inbox) -> Result<()> {
                 let flight = next.claim(&store.window, &tools);
                 next.parents(&tools);
                 store.commit("claim", serde_json::to_value(&flight)?, next)?;
-                publish_card(store, true)?;
+                activity = flight
+                    .as_ref()
+                    .filter(|_| pilot.is_some())
+                    .map(|f| Recorder::new(&f.run));
+                publish_card(store, true, activity.as_ref())?;
                 if let Some(f) = flight {
                     let spec = json!({"job":f.job,"step":f.step,"attempt":f.attempt,"mode":f.mode,"run":f.run,"limit":f.spec.limit,"delay":f.spec.delay,"challenge":f.spec.challenge,"text":store.book.jobs[&f.job].order.text});
                     eprintln!("start {}", f.run);
+                    let observer = activity.clone();
                     worker = Some(Worker::start(move |tx| {
                         if pilot.is_some()
                             && let Some(alias) = spec["text"]
                                 .as_str()
                                 .and_then(|s| s.strip_prefix("project/"))
                         {
-                            crate::projects::pilot::execute(alias, &f.run, f.mode, tx)
+                            crate::projects::pilot::execute(alias, &f.run, f.mode, tx, observer)
                         } else {
-                            crate::trial::run_step(spec, tx)
+                            crate::trial::run_observed(spec, tx, observer)
                         }
                     }));
                 }
             }
+        }
+        // Refresh only the disposable public projection, without adding book events
+        // or keeping a worker sender alive after the single attempt exits.
+        if let Some(a) = &activity
+            && a.dirty()
+        {
+            pilot::publish_monitor(store, dir, !closing && !store.book.frozen, Some(a));
         }
         // Only filesystem controls need a timer. Progress and the last sender
         // dropping wake us immediately, in order, on this attempt's own channel.

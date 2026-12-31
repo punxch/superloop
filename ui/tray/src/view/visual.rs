@@ -15,13 +15,30 @@ impl Dashboard {
         let mut feed = self.current.borrow_mut();
         feed.select(second.is_some());
         if let Some(generation) = feed.read_generation() {
-            feed.publish(
-                generation,
-                Snapshot {
-                    status: Status::Ready,
+            let mut snapshot = Snapshot {
+                status: Status::Ready,
+                ..Default::default()
+            };
+            if name == "monitor-v2" {
+                let card: serde_json::Value =
+                    serde_json::from_str(include_str!("../../../../tests/pilot/monitor-v2.json"))
+                        .unwrap();
+                let activity: superloop_contracts::monitor::Activity =
+                    serde_json::from_value(card["task"]["activity"].clone()).unwrap();
+                assert!(activity.valid("P0000000001-J001-S1-T1", true, true));
+                snapshot = Snapshot {
+                    status: Status::Busy,
+                    running: true,
+                    task: Some(("J001".into(), Mode::B)),
+                    node: Some(3),
+                    hint: Some(crate::monitor::title(activity.events.last().unwrap().stage)),
+                    elapsed_ms: Some(16000),
+                    pending: 1,
+                    activity: Some(activity),
                     ..Default::default()
-                },
-            );
+                };
+            }
+            feed.publish(generation, snapshot);
         }
         self.demo = second.map(|t| {
             let scenario = match name {
@@ -123,6 +140,7 @@ pub fn run() {
                 });
                 for (name, second, dark) in [
                     ("idle", None, false),
+                    ("monitor-v2", None, true),
                     ("edit", Some(16), false),
                     ("review", Some(25), true),
                     ("done", Some(35), false),

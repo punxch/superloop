@@ -41,6 +41,7 @@ pub(crate) fn spec(alias: &str, mode: Mode) -> Result<(u8, Vec<String>)> {
 
 pub(super) struct Queue<'a> {
     pub(super) run: &'a str,
+    pub(super) activity: Option<crate::trial::activity::Recorder>,
     root: PathBuf,
     send: mpsc::Sender<Value>,
 }
@@ -62,6 +63,9 @@ impl std::fmt::Display for FailedComponent {
 
 impl Queue<'_> {
     pub(super) fn component(&self, child: &str, step: usize, total: usize) {
+        if let Some(a) = &self.activity {
+            a.component(step, total);
+        }
         let _ = crate::pilot::save(
             &self.root.join("flow.json"),
             &json!({"run":self.run,"stage":"component","child":child,"step":step,"total":total}),
@@ -192,6 +196,7 @@ pub(crate) fn execute(
     run: &str,
     mode: Mode,
     send: mpsc::Sender<Value>,
+    activity: Option<crate::trial::activity::Recorder>,
 ) -> Result<Value> {
     ensure!(superloop_contracts::desk::identifier(run), "无效运行编号");
     check_registry()?;
@@ -200,7 +205,12 @@ pub(crate) fn execute(
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
     fs::create_dir(root.join("vault"))?;
     fs::create_dir(root.join("sealed"))?;
-    let q = Queue { run, root, send };
+    let q = Queue {
+        run,
+        root,
+        send,
+        activity,
+    };
     let work = workspace("P")?;
     super::run(&work, alias, mode, Launch::Run(Some(&q)))
 }
@@ -208,6 +218,7 @@ pub(crate) fn execute(
 #[cfg(test)]
 pub(crate) fn archive_fixture(root: PathBuf, work: &Path, report: &Value) -> Result<Value> {
     let q = Queue {
+        activity: None,
         run: root.file_name().unwrap().to_str().unwrap(),
         root: root.clone(),
         send: mpsc::channel().0,
@@ -237,6 +248,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let runs = temp.path().canonicalize()?;
         let q = Queue {
+            activity: None,
             run: "pilot-J001-S1-T1",
             root: runs.join("pilot-J001-S1-T1"),
             send: mpsc::channel().0,

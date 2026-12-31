@@ -1,0 +1,19 @@
+{
+  "schema": 2, "window": "P0000000001", "pid": 2, "seq": 3, "open": true,
+  "pending": 1, "frozen": false, "completed": 0,
+  "task": {
+    "id": "J001", "mode": "B", "phase": "Running", "pause_pending": false,
+    "run": "P0000000001-J001-S1-T1", "receipt": false, "settled_tokens": null,
+    "activity": {
+      "run": "P0000000001-J001-S1-T1", "started_ms": 1000, "duration_ms": null, "parts": 0,
+      "events": [
+        {"part":0,"stage":"scope","at_ms":0,"tokens":120,"model":"gpt-6.3-astra"},
+        {"part":0,"stage":"scope","at_ms":1250,"tokens":140,"model":"gpt-6.3-astra"},
+        {"part":0,"stage":"dispatch","at_ms":3000,"tokens":350,"model":"gpt-6.3-astra"},
+        {"part":0,"stage":"edit","at_ms":6000,"tokens":2050,"model":"deepseek-v4.1-flash"},
+        {"part":0,"stage":"handoff","at_ms":12100},
+        {"part":0,"stage":"wake","at_ms":12500,"tokens":622,"model":"gpt-6.3-astra"}
+      ]
+    }
+  }
+}

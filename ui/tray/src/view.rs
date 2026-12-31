@@ -27,7 +27,7 @@ pub struct Dashboard {
     observed: Observed,
 }
 
-// Only changes actually seen on the live panel. Never reconstruct missed stages.
+// Prefer host events. Old installations only expose the changes seen by this panel.
 #[derive(Default)]
 struct Observed {
     last: Option<Snapshot>,
@@ -40,14 +40,47 @@ impl Observed {
         if self.last.as_ref() == Some(s) {
             return;
         }
-        if self
-            .last
-            .as_ref()
-            .is_none_or(|p| p.task != s.task || p.running != s.running && s.running)
-            || s.task.is_none()
+        if self.last.as_ref().is_none_or(|p| {
+            p.window != s.window
+                || p.task != s.task
+                || p.running != s.running && s.running
+                || p.activity.is_some() != s.activity.is_some()
+        }) || s.task.is_none()
         {
             self.events.clear();
             self.since = Some(Instant::now());
+        }
+        if let Some(a) = &s.activity {
+            self.events = a
+                .events
+                .iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    let name = if e.stage == superloop_contracts::monitor::Stage::Scope
+                        && s.task.as_ref().is_some_and(|(_, mode)| *mode == Mode::B)
+                    {
+                        if i > 0 && a.events[i - 1].part == e.part {
+                            "核对第二份范围提案"
+                        } else {
+                            "核对第一份范围提案"
+                        }
+                    } else {
+                        crate::monitor::title(e.stage)
+                    };
+                    let label = if a.parts > 1 {
+                        format!("{} · {name}", e.part)
+                    } else {
+                        name.to_owned()
+                    };
+                    (e.at_ms / 1000, label)
+                })
+                .collect();
+            if s.status != Status::Busy || s.closing || s.paused_after {
+                self.events
+                    .push((s.elapsed_ms.unwrap_or(0) / 1000, description(s)));
+            }
+            self.last = Some(s.clone());
+            return;
         }
         let label = description(s);
         if self.events.last().is_none_or(|(_, v)| *v != label) {
@@ -263,8 +296,16 @@ fn clock(sec: u64) -> String {
     format!("{:02}:{:02}", sec / 60, sec % 60)
 }
 
-fn token_count(tokens: u32) -> String {
-    if tokens >= 1000 {
+fn token_count(tokens: impl Into<u64>) -> String {
+    let tokens = tokens.into();
+    if tokens >= 1_000_000 {
+        format!(
+            "{},{:03},{:03}",
+            tokens / 1_000_000,
+            tokens / 1000 % 1000,
+            tokens % 1000
+        )
+    } else if tokens >= 1000 {
         format!("{},{:03}", tokens / 1000, tokens % 1000)
     } else {
         tokens.to_string()
@@ -408,7 +449,7 @@ impl Dashboard {
                 .observed
                 .last
                 .as_ref()
-                .is_some_and(|p| p.task != s.task)
+                .is_some_and(|p| p.window != s.window || p.task != s.task)
             {
                 self.pinned = None;
             }
@@ -520,6 +561,23 @@ impl Dashboard {
             metrics
                 .child(metric("模拟耗时", clock(d.seconds()), c))
                 .child(metric("模拟 Token", token_count(d.tokens(None)), c))
+        } else if s.activity.is_some() || s.settled_tokens.is_some() {
+            let tokens = s.settled_tokens.or_else(|| s.activity.as_ref()?.measured());
+            metrics
+                .child(metric(
+                    "执行耗时",
+                    s.elapsed_ms.map_or("—".into(), |t| clock(t / 1000)),
+                    c,
+                ))
+                .child(metric(
+                    if s.settled_tokens.is_some() {
+                        "结算 Token"
+                    } else {
+                        "已计 Token"
+                    },
+                    tokens.map_or("—".into(), token_count),
+                    c,
+                ))
         } else {
             metrics
                 .child(metric("排队", value(s.pending), c))
@@ -622,7 +680,11 @@ impl Dashboard {
                 c.sub,
             ))
         };
-        let label = self.demo.as_ref().and_then(|d| d.stage_seconds(i));
+        let label = self
+            .demo
+            .as_ref()
+            .and_then(|d| d.stage_seconds(i))
+            .or_else(|| s.stage_seconds(i));
         let hover = if focus || selected {
             border
         } else {
@@ -762,7 +824,10 @@ impl Dashboard {
                 .child(text(name, 12., c.sub).w(px(64.)).flex_shrink_0())
                 .child(text(value, 13., c.ink).truncate())
         };
+        let measured = s.stage_events(i).filter_map(|e| e.model).last();
         let model = match (step.model, &self.demo) {
+            (_, None) if measured.is_some() => measured.unwrap().label().to_owned(),
+            (_, None) if i == 0 && s.activity.is_some() => "未上报".to_owned(),
             (None, _) => "本地规则".to_owned(),
             (Some(m), Some(_)) => format!("{m} · 模拟"),
             _ => "未上报".to_owned(),
@@ -775,6 +840,17 @@ impl Dashboard {
                     token_count(d.tokens(Some(i)))
                 )
             })
+        } else if let Some(sec) = s.stage_seconds(i) {
+            let tokens = s
+                .stage_events(i)
+                .filter_map(|e| e.tokens)
+                .reduce(|a, b| a + b);
+            let usage = match tokens {
+                Some(n) => format!("{} Token", token_count(n)),
+                None if i != 0 && step.model.is_none() => "本地执行".to_owned(),
+                None => "用量未上报".to_owned(),
+            };
+            format!("{}   ·   {usage}", clock(sec))
         } else {
             "未上报".to_owned()
         };
@@ -886,7 +962,11 @@ impl Dashboard {
                         if self.demo.is_some() {
                             format!("{count} 条 · 点击回看")
                         } else {
-                            "本次观察".to_owned()
+                            if s.activity.is_some() {
+                                format!("{count} 条 · 本次执行")
+                            } else {
+                                "本次观察".to_owned()
+                            }
                         },
                         12.,
                         c.sub,
@@ -950,7 +1030,7 @@ impl Dashboard {
             )
     }
 
-    fn footer(&self, c: &Palette, cx: &mut Context<Self>) -> Div {
+    fn footer(&self, s: &Snapshot, c: &Palette, cx: &mut Context<Self>) -> Div {
         let base = col(0.)
             .flex_shrink_0()
             .bg(c.card)
@@ -964,7 +1044,19 @@ impl Dashboard {
                     .h(px(77.))
                     .child(icon(IconName::LockKeyhole, 15., c.teal))
                     .child(
-                        text("只读监控   ·   单执行位   ·   每 800 ms 刷新", 12., c.sub).flex_1(),
+                        text(
+                            if s.activity.is_some() || s.settled_tokens.is_some() {
+                                format!(
+                                    "只读监控   ·   单执行位   ·   排队 {}   ·   已交付 {}",
+                                    s.pending, s.completed
+                                )
+                            } else {
+                                "只读监控   ·   单执行位   ·   每 800 ms 刷新".to_owned()
+                            },
+                            12.,
+                            c.sub,
+                        )
+                        .flex_1(),
                     )
                     .child(
                         row(7.)
@@ -1161,7 +1253,7 @@ impl Render for Dashboard {
                                     .child(self.inspector(&steps, &s, &c, cx)),
                             ),
                     )
-                    .child(self.footer(&c, cx)),
+                    .child(self.footer(&s, &c, cx)),
             )
     }
 }

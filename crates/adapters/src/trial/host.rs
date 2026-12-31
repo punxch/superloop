@@ -63,6 +63,7 @@ pub(super) fn run(
     action: &str,
     request: &Value,
     seconds: u64,
+    progress: Option<&activity::Recorder>,
 ) -> Result<(u32, i32, Vec<u8>, Vec<u8>)> {
     let out = tempfile::tempfile_in(path)?;
     let err = tempfile::tempfile_in(path)?;
@@ -98,6 +99,7 @@ pub(super) fn run(
         .unwrap()
         .write_all(&serde_json::to_vec(request)?);
     let start = Instant::now();
+    let mut sample_after = Duration::ZERO;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -110,6 +112,12 @@ pub(super) fn run(
             }
             child.wait()?;
             anyhow::bail!("{action} 超时，隔离运行目录并保留未结算项")
+        }
+        if let Some(recorder) = progress
+            && start.elapsed() >= sample_after
+        {
+            recorder.sample(path);
+            sample_after = start.elapsed() + Duration::from_millis(250);
         }
         std::thread::sleep(Duration::from_millis(50));
     };
@@ -266,6 +274,14 @@ impl Lab {
                 &json!({"run":self.job,"stage":action}),
             );
         }
+        let activity = self
+            .step
+            .as_ref()
+            .and_then(|s| s.activity.as_ref())
+            .cloned();
+        if let Some(a) = &activity {
+            a.begin(action);
+        }
         let (pid, code, stdout, stderr) = run(
             dir,
             &implementation,
@@ -280,6 +296,7 @@ impl Lab {
             } else {
                 30
             },
+            activity.as_ref().filter(|_| delegate),
         )?;
         let ended = now();
         let interrupted = action == "interrupt" || (verifying && code == 75 && cancel.is_file());
@@ -385,6 +402,12 @@ impl Lab {
                 "会话重用"
             );
             body["host_call"] = json!(call);
+        }
+        if let Some(activity) = activity
+            && reserve > 0
+            && let Some(tokens) = actual
+        {
+            activity.settled(action, &body, tokens, start, ended);
         }
         Ok((!interrupted).then_some(body))
     }

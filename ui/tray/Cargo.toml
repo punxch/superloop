@@ -12,6 +12,7 @@ resolver = "3"
 visual-tests = ["gpui-kit/test-support"]
 
 [dependencies]
+superloop-contracts = { path = "../../crates/contracts" }
 gpui-kit = { version = "=1.2.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSImage", "NSButton", "NSControl", "NSView"] }
@@ -25,3 +26,6 @@ async-channel = "2"
 opt-level = 1
 debug = false
 strip = "debuginfo"
+
+[dev-dependencies]
+tempfile = "3"

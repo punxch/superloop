@@ -52,7 +52,7 @@ pub(crate) fn pilot_card(store: &Store, open: bool) -> Result<String> {
 
 // The menu-bar app never needs the full book, order text, receipts or database.
 // This disposable projection must not affect the supervisor or recovery protocol.
-fn monitor(store: &Store, open: bool) -> Value {
+fn monitor(store: &Store, open: bool, activity: Option<&Recorder>) -> Value {
     let book = &store.book;
     let active = book.active.as_ref().map(|f| &f.job);
     let selected = active
@@ -66,18 +66,36 @@ fn monitor(store: &Store, open: bool) -> Value {
         .or_else(|| book.jobs.keys().next_back());
     let task = selected.and_then(|id| {
         let j = book.jobs.get(id)?;
+        let run = format!("{}-{id}-S1-T1", store.window);
+        let trace = activity.and_then(|a| {
+            a.snapshot(
+                &run,
+                j.order.mode == superloop_core::Mode::B,
+                active.is_some(),
+            )
+        });
         Some(json!({"id":id,"mode":j.order.mode,"phase":j.state.phase,
+            "activity":trace, "settled_tokens":(active.is_none() && j.tokens>0).then_some(j.tokens),
             "pause_pending": j.state.pause && active.is_some() && !j.state.cancelled,
             "run":book.active.as_ref().map(|f| &f.run),
             "receipt":j.state.success && j.receipt.as_ref().is_some_and(|receipt|
                 j.proofs.last().is_some_and(|p| receipt == &format!("OK-{}",p.run)))}))
     });
-    json!({"window":store.window,"pid":std::process::id(),"seq":book.seq,"open":open,
+    json!({"schema":superloop_contracts::monitor::SCHEMA,"window":store.window,"pid":std::process::id(),"seq":book.seq,"open":open,
         "pending":book.ready.len(),"frozen":book.frozen,"task":task,
         "completed":book.jobs.values().filter(|j| j.state.success && j.receipt.is_some()).count()})
 }
 
-pub(super) fn publish(store: &Store, dir: &Path, open: bool) -> Result<()> {
+pub(super) fn publish_monitor(store: &Store, dir: &Path, open: bool, activity: Option<&Recorder>) {
+    let _ = crate::pilot::save(&dir.join("monitor.json"), &monitor(store, open, activity));
+}
+
+pub(super) fn publish(
+    store: &Store,
+    dir: &Path,
+    open: bool,
+    activity: Option<&Recorder>,
+) -> Result<()> {
     let open = open && !store.book.frozen && !dir.join("STOP").try_exists()?;
     let card = pilot_card(store, open)?;
     crate::pilot::save(
@@ -91,7 +109,7 @@ pub(super) fn publish(store: &Store, dir: &Path, open: bool) -> Result<()> {
     if !path.try_exists()? {
         archive(&path, card.as_bytes())?;
     }
-    let _ = crate::pilot::save(&dir.join("monitor.json"), &monitor(store, open));
+    publish_monitor(store, dir, open, activity);
     Ok(())
 }
 
@@ -252,7 +270,7 @@ pub(crate) fn serve_pilot(dir: &Path, window: &str, restart: bool) -> Result<()>
         json!({"clean":outcome.is_ok() && !store.book.frozen, "held":store.book.ready}),
         store.book.clone(),
     )?;
-    publish(&store, dir, false)?;
+    publish(&store, dir, false, None)?;
     outcome?;
     ensure!(!store.book.frozen, "执行位已隔离");
     Ok(())
@@ -261,6 +279,57 @@ pub(crate) fn serve_pilot(dir: &Path, window: &str, restart: bool) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_card_is_scoped_to_one_flight_without_queue_side_effects() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().canonicalize()?;
+        let window = "P0000000001";
+        let mut store = Store::open(&dir.join("queue.sqlite3"), window.into())?;
+        let ready = Ready {
+            a: true,
+            b: true,
+            corrupt: vec![],
+        };
+        for name in ["private1", "private2"] {
+            let req = serde_json::from_value(
+                json!({"protocol_version":1,"window":window,"request_id":name,"session":"local",
+                "op":{"type":"submit","order":{"name":name,"text":"never-expose","mode":"B","steps":[{"limit":9}]}}}),
+            )?;
+            store.accept(&format!("{name}.txt"), req, &ready)?;
+        }
+        let mut next = store.book.clone();
+        let flight = next.claim(window, &ready).unwrap();
+        assert!(next.claim(window, &ready).is_none());
+        store.commit("claim", json!(flight), next)?;
+        let before = (json!(store.book), store.db.total_changes());
+        let recorder = Recorder::new(&flight.run);
+        publish_monitor(&store, &dir, true, Some(&recorder));
+        let mut card: Value = serde_json::from_slice(&fs::read(dir.join("monitor.json"))?)?;
+        for secret in [
+            "private",
+            "never-expose",
+            "J002",
+            "receipt_ref",
+            "window_path",
+            "candidate",
+        ] {
+            assert!(!card.to_string().contains(secret));
+        }
+        let mut expected: Value =
+            serde_json::from_str(include_str!("../../../../tests/pilot/monitor-v2.json"))?;
+        expected["pid"] = json!(std::process::id());
+        expected["task"]["activity"]["events"] = json!([]);
+        card["task"]["activity"]["started_ms"] = json!(1000);
+        assert_eq!(card, expected);
+        let stale = Recorder::new("P0000000001-J002-S1-T1");
+        assert!(monitor(&store, true, Some(&stale))["task"]["activity"].is_null());
+        // A failed UI publication cannot add a queue event or release the slot.
+        publish_monitor(&store, &dir.join("missing"), true, Some(&recorder));
+        assert_eq!(before, (json!(store.book), store.db.total_changes()));
+        assert_eq!(store.book.active.as_ref().unwrap().run, flight.run);
+        Ok(())
+    }
 
     #[test]
     fn rejection_proof_binds_original_bytes_and_cause() -> Result<()> {
@@ -298,7 +367,7 @@ mod tests {
                 fs::create_dir(dir.join(name))?;
             }
             let (mut store, _) = start(&dir, "sample", false)?;
-            publish(&store, &dir, true)?;
+            publish(&store, &dir, true, None)?;
             for file in ["first.txt", "second.txt"] {
                 fs::write(dir.join("inbox").join(file), b"}")?;
                 let mut event = rejection(file, FileRejection::Format, b"}");
@@ -306,7 +375,7 @@ mod tests {
                     event.as_object_mut().unwrap().remove("sha256");
                 }
                 store.commit("reject", event, store.book.clone())?;
-                publish(&store, &dir, true)?;
+                publish(&store, &dir, true, None)?;
             }
             drop(store);
             let prior = dir.join("cards/0002.md");
@@ -382,9 +451,9 @@ mod tests {
         inbox.scan(&mut store, &dir.join("inbox"), &dir, |_| panic!("replayed"))?;
         assert!(inbox.pending.is_empty());
         assert_eq!(store.book.jobs.len(), 1);
-        publish(&store, &dir, true)?;
+        publish(&store, &dir, true, None)?;
         File::create_new(dir.join("STOP"))?;
-        publish(&store, &dir, true)?;
+        publish(&store, &dir, true, None)?;
         let status: Value = serde_json::from_slice(&fs::read(dir.join("status.json"))?)?;
         assert_eq!(status["open"], false);
         assert_eq!(status["book"]["ready"], json!(["J001"]));
@@ -410,7 +479,7 @@ mod tests {
             json!({"clean":true,"held":store.book.ready}),
             store.book.clone(),
         )?;
-        publish(&store, &dir, false)?;
+        publish(&store, &dir, false, None)?;
         let closed: Value = serde_json::from_slice(&fs::read(dir.join("status.json"))?)?;
         let replayed = crate::pilot::backup::audit(&store.db, "sample", Some(&closed))?;
         assert_eq!(json!(replayed), closed["book"]);

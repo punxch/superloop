@@ -6823,6 +6823,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
+name = "superloop-contracts"
+version = "0.3.27+4.4"
+dependencies = [
+ "anyhow",
+ "serde",
+ "superloop-core",
+]
+
+[[package]]
+name = "superloop-core"
+version = "0.3.27+4.4"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "superloop-tray"
 version = "0.3.27+4.4"
 dependencies = [
@@ -6834,6 +6850,8 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "serde",
  "serde_json",
+ "superloop-contracts",
+ "tempfile",
 ]
 
 [[package]]

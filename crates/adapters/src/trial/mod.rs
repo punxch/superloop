@@ -1,3 +1,4 @@
+pub(crate) mod activity;
 mod host;
 pub(crate) mod restart;
 mod step;
@@ -12,6 +13,7 @@ use std::{
     fs::{self, File},
     path::{Path, PathBuf},
 };
+pub(crate) use step::run_observed;
 pub use step::run_step;
 use superloop_app::trial::{complete_report, transition, verification};
 use superloop_contracts::trial::{Binding, Report};

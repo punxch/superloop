@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import tomllib
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 PILOT = Path(__file__).resolve().parents[2] / "extensions/pilot"
 sys.path.insert(0, str(PILOT / "scoped"))
@@ -31,6 +31,11 @@ class Dispatch(unittest.TestCase):
             self.assertEqual(json.loads(spec.read_text())["task_label"], label)
             config = tomllib.loads((self.temp / "leader/.codex/config.toml").read_text())
             self.assertNotIn("mcp_servers", config)
+            self.assertFalse(config["permissions"]["public"]["network"]["enabled"])
+            self.assertEqual(set(config["permissions"]["public"]["filesystem"].values()), {"read"})
+            self.assertNotIn(str(self.temp), str(config["permissions"]))
+            for key in ("apps", "plugins", "browser_use", "computer_use", "external_agent_memory_import"):
+                self.assertFalse(config["features"][key])
             sender = tomllib.loads((self.temp / "sender/.codex/config.toml").read_text())
             self.assertEqual(config["project_doc_max_bytes"], 0)
             self.assertEqual(sender["project_doc_max_bytes"], 0)
@@ -53,6 +58,12 @@ class Dispatch(unittest.TestCase):
             prompt = rack.load(self.temp / "input.json")["task"]
             self.assertIn(binding["ticket"], prompt)
             self.assertNotIn(label, prompt)
+            self.assertNotIn(str(self.run), prompt)
+            self.assertNotIn(binding["ticket"], str(config))
+            spec = rack.load(self.temp / "task.json")
+            self.assertEqual(spec["scope"]["allowed_paths"], ["units.py"])
+            self.assertEqual(spec["scope"]["max_changed_files"], 1)
+            self.assertNotIn(binding["ticket"], str(spec))
             self.assertNotIn("units.py", prompt)
             self.assertIn(str(dispatch.HERE), (self.temp / "bin/codebuddy").read_text())
             self.assertIn(str(dispatch.HERE), (self.temp / "bin/codex").read_text())
@@ -118,6 +129,7 @@ class Completion(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(dispatch.delegate.variant, "load_step", return_value=SimpleNamespace(limit=9)))
         self.enterContext(patch.object(dispatch.codex, "audit_commands", return_value=[]))
         self.enterContext(patch.object(dispatch, "turn", side_effect=self.turn))
+        self.original_edit = dispatch.edit
         self.enterContext(patch.object(dispatch, "edit", side_effect=self.edit))
         self.calls = []
         self.started = asyncio.Event()
@@ -134,6 +146,10 @@ class Completion(unittest.IsolatedAsyncioTestCase):
         if review:
             self.assertEqual(cwd, self.repo)
             self.assertTrue((self.temp / "wake.json").is_file())
+            if self.fault == "review_crash":
+                raise dispatch.rack.Rejected("leader_exit")
+            if self.fault == "cancel_review":
+                (self.vault / "cancel").touch()
             for text in ("opaque", "private", self.label, "first-thread", "workbuddy_execute", "author-text"):
                 self.assertNotIn(text, prompt)
         else:
@@ -237,6 +253,45 @@ class Completion(unittest.IsolatedAsyncioTestCase):
             await dispatch.cycle(self.run, self.temp, "private")
         self.assertEqual(self.calls, [])
         self.assertFalse(self.started.is_set())
+
+    async def test_crash_after_wake_never_replays_the_attempt(self):
+        self.fault = "review_crash"
+        self.release.set()
+        for _ in range(2):
+            with self.assertRaises(dispatch.rack.Rejected):
+                await dispatch.cycle(self.run, self.temp, "private")
+        self.assertEqual([h for h, _ in self.calls], ["sender", "review"])
+        self.assertTrue((self.temp / "wake.json").is_file())
+        self.assertFalse((self.temp / "leader.json").exists())
+
+    async def test_cancel_during_review_never_publishes_success(self):
+        self.fault = "cancel_review"
+        self.release.set()
+        with self.assertRaises(dispatch.buddy.Rejected):
+            await dispatch.cycle(self.run, self.temp, "private")
+        self.assertFalse((self.temp / "leader.json").exists())
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_cancellation_of_waiter_reaps_bridge_before_return(self):
+        waiting = asyncio.Event()
+        proc = Mock(returncode=None)
+        async def wait():
+            if not waiting.is_set():
+                waiting.set()
+                await asyncio.Future()
+            return -15
+        proc.wait = AsyncMock(side_effect=wait)
+        # Exercise the real wait/finally path, with no child or model process.
+        with patch.object(asyncio, "create_subprocess_exec", new=AsyncMock(return_value=proc)):
+            task = asyncio.create_task(self.original_edit(self.temp, self.binding["editor"]))
+            await asyncio.wait_for(waiting.wait(), 2)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 2)
+        proc.terminate.assert_called_once()
+        self.assertEqual(proc.wait.await_count, 2)
+        proc.kill.assert_not_called()
+        self.assertFalse((self.temp / "wake.json").exists())
 
     async def test_no_wake_after_failure(self):
         (self.repo / "units.py").write_text("changed")
