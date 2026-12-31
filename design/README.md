@@ -12,6 +12,16 @@
 - [ADR-0002　两种开发模式共用独立验收](../docs/adr/0002-independent-acceptance.md)
 - [ADR-0003　失败用量与成功交付分别判定](../docs/adr/0003-failure-accounting.md)
 
+### 跨 Agent 委派提案
+
+[第 6–10 阶段委派规格](28-delegation-spec.md)汇总计划复核、角色边界、离线验收和真实单任务的授权条件。下列决策均为提案，未改变当前试用范围。
+
+- [ADR-0004　由监督器串行决定委派启动与取消](../docs/adr/0004-scoped-delegation.md)
+- [ADR-0005　单独记录委派完成结果的投递](../docs/adr/0005-completion-delivery.md)
+- [ADR-0006　依据启动证据恢复委派，保留未结算预留](../docs/adr/0006-delegation-recovery.md)
+- [ADR-0007　由宿主生成复核材料，复核会话不执行命令](../docs/adr/0007-review-evidence.md)
+- [ADR-0008　托盘只展示监督器可证明的投递状态](../docs/adr/0008-delegation-observation.md)
+
 ## 当前设计
 
 | 文档 | 适合查阅的内容 |
