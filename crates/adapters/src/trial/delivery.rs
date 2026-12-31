@@ -158,6 +158,16 @@ pub(crate) struct Snapshot {
     pub version: u64,
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum Confirmation {
+    /// The original review already confirmed this delivery.
+    Original,
+    /// Delivered, but no separate confirmation has been recorded yet.
+    NeedsRereview,
+    /// A separate read-only rereview passed; only acceptance remains.
+    RereviewPassed,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
@@ -198,6 +208,23 @@ pub(crate) struct Record {
 }
 
 impl Record {
+    /// Recovery reads only committed confirmation facts. A crash after a
+    /// separate rereview passed continues with acceptance; an issued or
+    /// rejected rereview is never replayed or treated as confirmed.
+    pub(crate) fn confirmation(&self) -> Result<Confirmation> {
+        if self.snapshot.review == Some(true) {
+            return Ok(Confirmation::Original);
+        }
+        ensure!(self.snapshot.state == State::Delivered, "未核实原复核答复");
+        match (&self.rereview, self.rereview_passed) {
+            (None, None) => Ok(Confirmation::NeedsRereview),
+            (Some(_), None) => anyhow::bail!("补审已有操作，禁止重放"),
+            (Some(_), Some(true)) => Ok(Confirmation::RereviewPassed),
+            (Some(_), Some(false)) => anyhow::bail!("补审未通过"),
+            (None, Some(_)) => anyhow::bail!("复核证据冲突"),
+        }
+    }
+
     fn advance(&mut self, event: &Event) -> Result<()> {
         ensure!(event.owner == self.owner, "投递代次冲突");
         let view = &mut self.snapshot;

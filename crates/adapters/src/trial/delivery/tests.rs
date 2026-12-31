@@ -363,6 +363,50 @@ fn a_rereview_is_separate_from_the_original_delivery_and_can_precede_reverificat
 }
 
 #[test]
+fn confirmation_resumes_a_recorded_passed_rereview_without_replaying() -> Result<()> {
+    let (db, key) = pending()?;
+    let review = "R1-component-op-8";
+    claim(&db, &key, 1)?;
+    intent(&db, &key, 1)?;
+    delivered(&db, &key, 1)?;
+    assert_eq!(
+        inspect(&db)?.unwrap().confirmation()?,
+        Confirmation::NeedsRereview
+    );
+    authorize_repair(&db, &key, Repair::Rereview, review)?;
+    assert!(inspect(&db)?.unwrap().confirmation().is_err());
+    finish_rereview(&db, &key, review, true)?;
+    let passed = inspect(&db)?.unwrap();
+    assert_eq!(passed.confirmation()?, Confirmation::RereviewPassed);
+    assert_eq!(passed.snapshot.state, State::Delivered);
+    assert_eq!(passed.snapshot.review, None);
+    assert_eq!(passed.rereview_passed, Some(true));
+    assert!(authorize_repair(&db, &key, Repair::Rereview, "R1-component-op-9").is_err());
+    Ok(())
+}
+
+#[test]
+fn a_rejected_rereview_or_confirmed_review_cannot_enter_repair() -> Result<()> {
+    let (db, key) = pending()?;
+    claim(&db, &key, 1)?;
+    intent(&db, &key, 1)?;
+    delivered(&db, &key, 1)?;
+    authorize_repair(&db, &key, Repair::Rereview, "R1-component-op-8")?;
+    finish_rereview(&db, &key, "R1-component-op-8", false)?;
+    assert!(inspect(&db)?.unwrap().confirmation().is_err());
+
+    let (db, key) = pending()?;
+    claim(&db, &key, 1)?;
+    intent(&db, &key, 1)?;
+    acknowledge(&db, &key, 1, true)?;
+    assert_eq!(
+        inspect(&db)?.unwrap().confirmation()?,
+        Confirmation::Original
+    );
+    Ok(())
+}
+
+#[test]
 fn offline_replay_preserves_reclaimed_delivery_and_rejects_an_incomplete_history() -> Result<()> {
     let db = Connection::open_in_memory()?;
     assert!(archive(&db)?.is_none());

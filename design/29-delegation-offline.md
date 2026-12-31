@@ -44,4 +44,17 @@
 | 托盘独立工作区 | 1.874 秒 | 14 通过 |
 | 隐私钩子及 Node 桥接 | 10.653 秒及 0.793 秒 | 各 8 项通过 |
 
+表中 Rust 全量结果早于 `a0c9519` 新增的一条备份反例，该反例只经定向复测。`a0c9519` 时 Rust 用例合计 140 项（15 项默认忽略）、Python 136 项、托盘 14 项、隐私钩子 8 项、Node 8 项（`bridge.test.mjs` 1 项与 `scoped_bridge.test.mjs` 7 项）；后续补强新增 Rust 5 项、Python 1 项后分别为 145 项和 137 项。设置 `SUPERLOOP_TEST_BIN` 后 Python 的 2 项二进制对账不跳过。复跑托盘需按 [托盘说明](../ui/tray/README.md)使用 Rust 1.100.0，并在允许创建嵌套 `sandbox-exec` 子进程的普通终端执行；否则相关 scoped 传输与恢复用例以 71 退出。
+
 仍未覆盖实际进程守护下的整窗故障切换、真实安装包的回退、界面绘制效果和真实模型对工具限制的执行。原始账本、路径和运行日志留在本地。
+
+## 后续补强
+
+`a0c9519` 之后的补强仍只做离线验证：保持单执行位，不启动后台、不调用真实模型、不写回工程。
+
+- 补审通过后、进入独立验收前崩溃时，恢复按已提交的补审结论继续验收，不再申请第二次补审或重放原委派。状态机入口 `delivery::Confirmation` 与 `confirm_review` 同步收窄；用例为 `confirmation_resumes_a_recorded_passed_rereview_without_replaying` 和 `sealed_pilot_resumes_after_a_passed_rereview_without_paying_again`。
+- 补审启动沿用监督器归属核对：`SealedReview` 以当前父进程作为 supervisor，`owner.lock` 必须由当前监督器持有且内容为原许可摘要；`restart::review` 与恢复路径在发起补审前先取得同一租约。用例为 `test_rereview_binds_the_restarted_supervisor_and_its_owner_lock`、`resume_refuses_a_live_owner_and_reclaims_the_lease_after_crash`。
+- 暂停和下步换人只记录后续分工：B 模式当前步骤继续完成并通过验收，之后才在暂停点换人；用例为 `paused_scoped_b_keeps_the_active_attempt_and_only_changes_the_next_step`。
+- 新增真实子进程故障样例：存活持有者存在时恢复被拒且不新增调用，持有者被 SIGKILL 后归属锁由系统释放并可重新取得租约。
+
+当前会话复测（未改变用例定义）：核心 12、应用 2、适配器集成 6、Python 137、Node 8、托盘 14（Rust 1.100.0）、隐私钩子 8 通过。Rust 适配器库 101 通过、12 忽略；9 项（原 8 项及新增的整链路补审恢复用例）因当前宿主禁止嵌套 `sandbox-exec`（退出 71）无法在本会话执行，须在普通终端与其余 Rust 用例一并复测（当前工作区合计 145 项 Rust 用例）。开发模型调用仍为零。

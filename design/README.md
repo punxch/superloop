@@ -16,7 +16,7 @@
 
 [第 6–10 阶段委派规格](28-delegation-spec.md)汇总计划复核、角色边界、离线验收和真实单任务的授权条件。下列决策均为提案，未改变当前试用范围。
 
-[单执行位委派离线复核](29-delegation-offline.md)记录 #18–#29 的回归结果、恢复授权范围和正式验收缺项。
+[单执行位委派离线复核](29-delegation-offline.md)记录 #18–#29 的回归结果、恢复授权范围、正式验收缺项与后续补强。
 
 - [ADR-0004　由监督器串行决定委派启动与取消](../docs/adr/0004-scoped-delegation.md)
 - [ADR-0005　单独记录委派完成结果的投递](../docs/adr/0005-completion-delivery.md)

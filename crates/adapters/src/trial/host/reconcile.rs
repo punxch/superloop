@@ -215,6 +215,7 @@ pub(crate) fn reconcile(run: &str) -> Result<Value> {
         tools,
         contract: evidence["contract"].clone(),
         step: None,
+        lease: None,
     };
     if let Ok((info, total)) = no_change(&lab, &rows, call, start, end.context("缺少调用终态")?)
     {

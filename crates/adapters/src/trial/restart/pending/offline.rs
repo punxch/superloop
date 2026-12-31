@@ -1,5 +1,11 @@
 use super::*;
 
+const OWNER_HOLDER: &str = "import fcntl,os,sys,time\n\
+fd=os.open(sys.argv[1], os.O_RDONLY)\n\
+fcntl.flock(fd, fcntl.LOCK_EX)\n\
+open(sys.argv[2], 'x').close()\n\
+time.sleep(30)\n";
+
 fn prepared(root: &Path, pending: bool) -> Result<(Value, Lab, i64)> {
     let run = "P0000000001-J001-S1-T1";
     let path = root.join(run);
@@ -388,6 +394,96 @@ fn sealed_pilot_cannot_replay_an_unapproved_review() -> Result<()> {
             |r| r.get::<_, i64>(0)
         )?,
         0
+    );
+    Ok(())
+}
+
+#[test]
+fn resume_refuses_a_live_owner_and_reclaims_the_lease_after_crash() -> Result<()> {
+    let dir = host::offline::workspace()?;
+    let root = dir.path();
+    let (spec, key) = interrupted(root)?;
+    let path = root.join(&key.run);
+    let vault = path.join("vault");
+    let ready = vault.join("holder-ready");
+    let mut holder = Process::new(PY)
+        .args(["-IBS", "-c", OWNER_HOLDER])
+        .arg(vault.join("owner.lock"))
+        .arg(&ready)
+        .spawn()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !ready.exists() {
+        ensure!(std::time::Instant::now() < deadline, "持有进程未就绪");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (tx, _rx) = mpsc::channel();
+    let held = resume_at(
+        Recovery::Running,
+        root.into(),
+        root,
+        spec.clone(),
+        tx.clone(),
+        None,
+    )
+    .unwrap_err();
+    ensure!(held.to_string().contains("旧监督器仍在运行"), "{held:#}");
+    let db = Connection::open(vault.join("supervisor.sqlite3"))?;
+    assert_eq!(
+        db.query_row("SELECT count(*), sum(actual IS NULL) FROM calls", [], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })?,
+        (3, 1)
+    );
+    holder.kill()?;
+    holder.wait()?;
+    let lease = File::open(vault.join("owner.lock"))?;
+    lease.try_lock().context("崩溃后应释放归属锁")?;
+    Ok(())
+}
+
+#[test]
+fn sealed_pilot_resumes_after_a_passed_rereview_without_paying_again() -> Result<()> {
+    let dir = host::offline::workspace()?;
+    let root = dir.path();
+    let (spec, mut lab, _) = sealed(root)?;
+    let record = sealed_record(&lab)?;
+    let answer = review_once(&mut lab, &record, true)?;
+    assert_eq!(answer["accepted"], true);
+    let repaired = delivery::inspect(&lab.db)?.unwrap();
+    assert_eq!(repaired.snapshot.state, delivery::State::Delivered);
+    assert_eq!(repaired.rereview_passed, Some(true));
+    drop(lab);
+    // A restart without another approval continues from the recorded pass.
+    let (tx, rx) = mpsc::channel();
+    let result = resume_at(
+        Recovery::Reviewing {
+            allow_rereview: false,
+        },
+        root.into(),
+        root,
+        spec,
+        tx,
+        None,
+    )?;
+    assert_eq!(result["status"], "pass");
+    assert_eq!(result["tokens"], 41);
+    assert_eq!(rx.try_iter().count(), 1);
+    let db = Connection::open(
+        root.join(&record.binding.run)
+            .join("vault/supervisor.sqlite3"),
+    )?;
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM calls WHERE role='rereview'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM trial_receipt", [], |r| r
+            .get::<_, i64>(0))?,
+        1
     );
     Ok(())
 }

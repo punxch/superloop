@@ -1,6 +1,7 @@
 """Real Rack, MCP and Bridge transports. Both model CLIs are local fixtures."""
 from datetime import datetime, timezone
 from contextlib import nullcontext, redirect_stdout
+import fcntl
 import io
 import json
 from importlib import import_module
@@ -259,11 +260,16 @@ def rereview(run):
     with (patch.object(sys.modules["grant"], "ROOT", root), patch.object(d.delegate.variant.checker, "ROOT", root),
           patch.multiple(d.codex, AUTH=run / "unused", ROOT=root, CODEX=str(run / "fake-codex")),
           patch.object(sys, "argv", ["dispatch.py", str(run), "rereview"])):
-        sealed = d.buddy.Grant(run).seal()
+        grant = d.buddy.Grant(run)
+        sealed = grant.seal()
         request = dict(operation_id="new-op", call_id="new-call", candidate_ref=sealed["candidate_ref"],
                        contract_ref=sealed["contract_ref"])
+        owner = run / "vault/owner.lock"
+        owner.write_text(grant.refs["permit_ref"])
         out = io.StringIO()
-        with patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(request).encode()))), redirect_stdout(out):
+        with (owner.open() as lock, patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(request).encode()))),
+              redirect_stdout(out)):
+            fcntl.flock(lock, fcntl.LOCK_EX)
             d.main()
         turn = json.loads(out.getvalue())
         assert turn["accepted"] and turn["thread"] == "3" * 36 and turn["role"] == "rereview"

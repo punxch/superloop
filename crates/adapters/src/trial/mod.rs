@@ -116,6 +116,8 @@ struct Lab {
     tools: BTreeMap<PathBuf, String>,
     contract: Value,
     step: Option<step::Step>,
+    // Exclusive lease on vault/owner.lock while this supervisor runs a role.
+    lease: Option<std::fs::File>,
 }
 
 impl Lab {
@@ -245,6 +247,7 @@ impl Lab {
             tools: BTreeMap::new(),
             contract: Value::Null,
             step,
+            lease: None,
         })
     }
     fn prepare(&mut self) -> Result<()> {
@@ -554,6 +557,7 @@ mod tests {
             tools: BTreeMap::new(),
             contract: Value::Null,
             step: None,
+            lease: None,
         };
         lab.quarantine()?;
         lab.quarantine()?;

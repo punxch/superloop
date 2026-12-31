@@ -109,6 +109,32 @@ time.sleep(5)
                 asyncio.run(dispatch.edit(self.run, self.env, launch=dispatch.Launch(self.grant)))
         self.assert_reaped()
 
+    def test_rereview_binds_the_restarted_supervisor_and_its_owner_lock(self):
+        permit_ref = "a" * 64
+        original = SimpleNamespace(
+            run=self.run, vault=self.vault,
+            permit=dict(mode="B", job_id=self.run.name, expires=time.time() + 120),
+            refs=dict(permit_ref=permit_ref, call_id="old-call", operation_id="old-op",
+                      candidate_ref="candidate", contract_ref="contract"))
+        request = dict(operation_id="new-op", call_id="new-call",
+                       candidate_ref="candidate", contract_ref="contract")
+        dispatch.rack.put(self.vault / "review-allow.json",
+                          dict(candidate_ref="candidate", permit_ref=permit_ref))
+        self.enterContext(patch.object(dispatch.buddy, "Grant", return_value=original))
+        self.enterContext(patch.object(dispatch.buddy, "validate_run"))
+        review = dispatch.SealedReview(self.run, request)
+        self.assertEqual(review.permit["supervisor"], os.getppid())
+        (self.vault / "revoked").write_text(permit_ref)
+        owner = self.vault / "owner.lock"
+        owner.write_text(permit_ref)
+        launch = dispatch.Launch(review)
+        launch.review_role = "rereview"
+        with owner.open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            launch.check()
+        with self.assertRaisesRegex(dispatch.buddy.Rejected, "owner_gone"):
+            launch.check()
+
     def test_review_stops_when_supervisor_drops_ownership_with_pid_still_alive(self):
         self.grant.permit["supervisor"] = os.getpid()
         owner = self.vault / "owner.lock"

@@ -407,6 +407,42 @@ fn paused_handoff_requires_resume_and_cannot_replace_a_running_final_step() {
 }
 
 #[test]
+fn paused_scoped_b_keeps_the_active_attempt_and_only_changes_the_next_step() {
+    let mut l = new();
+    let mut job = submit("乙");
+    job["order"]["mode"] = json!("B");
+    job["order"]["steps"] = json!([{"limit":9},{"limit":7}]);
+    l.cmd("a", job);
+    let active = l.claim();
+    let pause = l.cmd("p", ctrl("J001", l.job().control, "pause"));
+    assert_eq!(pause.result, "已受理，待暂停");
+    assert!(l.job().pause && !l.job().cancelled);
+    assert_eq!(l.s.book.active.as_ref().unwrap().run, active);
+    let mut early = ctrl("J001", l.job().control, "switch");
+    early["next"] = json!("A");
+    assert_eq!(l.cmd("switch", early).result, "控制被拒");
+    assert_eq!(l.job().phase, Phase::Running);
+    l.verify();
+    l.done(false);
+    assert_eq!(l.job().accepted, 1);
+    assert_eq!(l.job().phase, Phase::Paused);
+    assert_eq!(l.job().mode, None);
+    assert_eq!(l.job().next, Some(Mode::B));
+    assert!(l.s.book.ready.is_empty());
+    let mut switch = ctrl("J001", l.job().control, "switch");
+    switch["next"] = json!("A");
+    let switched = l.cmd("switch-after-pause", switch);
+    assert_eq!(switched.result, "已暂停，下步 A");
+    assert_eq!(l.job().next, Some(Mode::A));
+    assert_eq!(l.job().phase, Phase::Paused);
+    let reply = l.cmd("resume", ctrl("J001", l.job().control, "resume"));
+    assert_eq!(reply.result, "排队中，下步 A");
+    assert_eq!(l.job().phase, Phase::Queued);
+    assert_eq!(l.job().next, Some(Mode::A));
+    assert_eq!(l.job().accepted, 1);
+}
+
+#[test]
 fn late_finish_settles_once_and_cannot_advance_the_next_run() -> Result<()> {
     let mut l = new();
     l.cmd("a", submit("甲"));

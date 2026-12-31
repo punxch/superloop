@@ -105,10 +105,34 @@ fn gate(lab: &Lab) -> Result<File> {
     Ok(gate)
 }
 
+// One owner lease covers every role started under this supervisor. Taking
+// it before validation keeps the lock and its evidence paired.
+fn owner_lease(vault: &Path) -> Result<File> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(vault.join("owner.lock"))?;
+    file.try_lock().context("旧监督器仍在运行")?;
+    ensure!(
+        file.metadata()?.nlink() == 1
+            && fs::read_to_string(vault.join("owner.lock"))? == hash(vault.join("permit.json"))?,
+        "监督器归属凭据不符"
+    );
+    Ok(file)
+}
+
+pub(super) fn ensure_owner(lab: &mut Lab) -> Result<()> {
+    if lab.lease.is_none() {
+        lab.lease = Some(owner_lease(&lab.path.join("vault"))?);
+    }
+    Ok(())
+}
+
 pub(super) fn review_once(lab: &mut Lab, record: &Record, repair: bool) -> Result<Value> {
     let key = &record.binding;
     let (op, call) = lab.ids();
     let v = lab.path.join("vault");
+    ensure_owner(lab)?;
     ensure!(
         !v.join("rereview-intent.json").try_exists()?
             && !v.join("rereview-closed.json").try_exists()?
@@ -356,15 +380,7 @@ fn resume_at(
     let path = runs.join(run);
     let v = path.join("vault");
     ensure!(v.canonicalize()? == v && !path.join("evidence.json").try_exists()?);
-    let lease = File::options()
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(v.join("owner.lock"))?;
-    lease.try_lock().context("旧监督器仍在运行")?;
-    ensure!(
-        lease.metadata()?.nlink() == 1
-            && fs::read_to_string(v.join("owner.lock"))? == hash(v.join("permit.json"))?
-    );
+    let lease = owner_lease(&v)?;
     let mut step = step::Step::from_value(spec, send)?;
     let pending = matches!(recovery, Recovery::Running);
     // A completed delegate already has a review turn. Never project a
@@ -373,6 +389,7 @@ fn resume_at(
         step.activity = activity;
     }
     let mut lab = load_lab(root, path, step, pending)?;
+    lab.lease = Some(lease);
     let mut scopes = Vec::new();
     {
         let mut stmt=lab.db.prepare("SELECT data FROM observations WHERE json_extract(data,'$.action')='scope' ORDER BY rowid")?;

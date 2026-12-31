@@ -652,8 +652,10 @@ class SealedReview:
              and all(isinstance(request[k], str) and 0 < len(request[k]) <= 256
                      and request[k] != original.refs[k] for k in ("operation_id", "call_id")), "rereview_binding")
         self.refs = original.refs | request
-        # A restart changes the parent, never the original deadline.
-        self.permit = {"expires": min(original.permit["expires"], time.time() + 205)}
+        # A restart changes the parent, never the original deadline. The new
+        # supervisor must prove ownership through the same owner.lock lease.
+        self.permit = {"expires": min(original.permit["expires"], time.time() + 205),
+                       "supervisor": os.getppid()}
         if "project" in original.permit:
             self.permit["project"] = original.permit["project"]
         self.approval = codex.parse_json(buddy.read(self.vault / "review-allow.json")[0])

@@ -184,6 +184,7 @@ fn load_lab(root: PathBuf, path: PathBuf, step: step::Step, pending: bool) -> Re
         tools,
         contract,
         step: Some(step),
+        lease: None,
     };
     Ok(lab)
 }
@@ -232,6 +233,7 @@ fn confirm_review(lab: &mut Lab, allow_rereview: bool) -> Result<Value> {
     let row = serde_json::from_str::<Value>(&leader)?;
     let result = &row["result"];
     let record = pending::sealed_record(lab)?;
+    pending::ensure_owner(lab)?;
     ensure!(
         row["call_id"] == record.binding.call
             && row["operation_id"] == record.binding.operation
@@ -245,9 +247,9 @@ fn confirm_review(lab: &mut Lab, allow_rereview: bool) -> Result<Value> {
         inspection.last() == Some(&ReviewAfterDelivery)
             && result["writer"] == json_file(&lab.path.join("vault/written.json"))?
     );
-    let repair = record.snapshot.state == delivery::State::Delivered;
+    let confirmation = record.confirmation()?;
+    let repair = confirmation == delivery::Confirmation::NeedsRereview;
     let decision = if repair {
-        ensure!(record.rereview.is_none(), "补审已有操作，禁止重放");
         ensure!(allow_rereview, "未授权本次补审");
         recover(
             lab,
@@ -261,7 +263,6 @@ fn confirm_review(lab: &mut Lab, allow_rereview: bool) -> Result<Value> {
             Effect::Review,
         )?
     } else {
-        ensure!(record.snapshot.review == Some(true), "未核实原复核答复");
         Value::Null
     };
     let mut inspect = Command::new(Kind::Inspect);
