@@ -647,6 +647,35 @@ mod tests {
     }
 
     #[test]
+    fn window_switch_cannot_reset_the_execution_budget() -> Result<()> {
+        let (_tmp, dir, mut store) = sample_mode("B")?;
+        let ready = Ready {
+            b: true,
+            ..Ready::default()
+        };
+        let mut next = store.book.clone();
+        let flight = next.claim("sample", &ready).context("没有待办")?;
+        store.commit("claim", json!(flight), next)?;
+        assert_eq!(store.book.launches, 1);
+        drop(store);
+        // 换用另一个窗口标识重开同一队列被拒，不能借此清空本窗口已用的执行预算。
+        assert!(start(&dir, "another", true).is_err());
+        // 重启原窗口后预算计数、在途尝试与执行位均保持，不归零也不重新派发。
+        let (mut store, _) = start(&dir, "sample", true)?;
+        assert_eq!(store.book.launches, 1);
+        assert!(store.book.claim("sample", &ready).is_none());
+        assert_eq!(
+            store.db.query_row(
+                "SELECT count(*) FROM attempts",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
     fn restart_recovers_delivery_and_rejection_before_archival() -> Result<()> {
         let (_tmp, dir, mut store) = sample()?;
         fs::write(dir.join("inbox/bad.txt"), "bad")?;

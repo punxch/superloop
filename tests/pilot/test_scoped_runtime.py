@@ -59,6 +59,58 @@ time.sleep(5)
                 launch.closed("review", 42)
         self.assertFalse((self.vault / "review-closed.json").exists())
 
+    def test_cleanup_time_keeps_counting_against_the_shared_deadline(self):
+        clock = dict(wall=1_000.0, mono=100.0)
+        self.grant.permit["expires"] = clock["wall"] + 120
+        with (patch.object(time, "time", side_effect=lambda: clock["wall"]),
+              patch.object(time, "monotonic", side_effect=lambda: clock["mono"])):
+            launch = dispatch.Launch(self.grant)
+            launch.budget("sender")
+            self.assertEqual(launch.remaining(), 120)
+            # 停止后回收静默进程并等待进程组退出的 100 秒仍计入同一时限。
+            clock["wall"] += 100
+            clock["mono"] += 100
+            self.assertEqual(launch.remaining(), 20)
+            # 余量不足即停派；安全收尾耗时不会为下一步重置或延长时限。
+            with self.assertRaisesRegex(dispatch.buddy.Rejected, "execution_timeout"):
+                launch.budget("review")
+            self.assertEqual(launch.remaining(), 20)
+
+    def test_rereview_cannot_reset_the_original_deadline(self):
+        permit_ref = "a" * 64
+
+        def sealed(expires):
+            original = SimpleNamespace(
+                run=self.run, vault=self.vault,
+                permit=dict(mode="B", job_id=self.run.name, expires=expires),
+                refs=dict(permit_ref=permit_ref, call_id="old-call", operation_id="old-op",
+                          candidate_ref="candidate", contract_ref="contract"))
+            request = dict(operation_id="new-op", call_id="new-call",
+                           candidate_ref="candidate", contract_ref="contract")
+            with patch.object(dispatch.buddy, "Grant", return_value=original), \
+                 patch.object(dispatch.buddy, "validate_run"):
+                return dispatch.SealedReview(self.run, request)
+
+        dispatch.rack.put(self.vault / "review-allow.json",
+                          dict(candidate_ref="candidate", permit_ref=permit_ref))
+        near_expires = time.time() + 20
+        near = sealed(near_expires)
+        self.assertEqual(near.permit["expires"], near_expires)
+        (self.vault / "revoked").write_text(permit_ref)
+        owner = self.vault / "owner.lock"
+        owner.write_text(permit_ref)
+        launch = dispatch.Launch(near)
+        launch.review_role = "rereview"
+        with owner.open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(dispatch.buddy.Rejected, "execution_timeout"):
+                launch.budget("review")
+        # 原许可时限再长，新复核窗口也最多沿用原时限并受 205 秒上限约束。
+        far = time.time() + 10_000
+        capped = sealed(far)
+        self.assertLessEqual(capped.permit["expires"], time.time() + 205)
+        self.assertLess(capped.permit["expires"], far)
+
     def test_project_cancel_reaps_silent_sender_and_descendants(self):
         with patch.object(dispatch.codex, "CODEX", self.fake):
             with self.assertRaisesRegex(dispatch.buddy.Rejected, "revoked"):
