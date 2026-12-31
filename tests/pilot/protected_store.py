@@ -136,7 +136,8 @@ class Store:
                 require(not os.listdir(fd), "initial state not empty")
 
     @contextmanager
-    def checked(self):
+    def checked_installation(self):
+        """Verify fixed program and directory pins before consulting mutable state."""
         with directory(self.root) as base:
             volume(base).check(self.volume)
             require(identity(base) == self.root_id and set(os.listdir(base)) == self.dirs.keys(),
@@ -149,9 +150,14 @@ class Store:
                         require(inventory(fd, self.volume.device) == self.install, "program or config changed")
             with directory("private", base) as state:
                 require(identity(state) == self.dirs["private"], "state replaced")
-                require(set(os.listdir(state)) == self.slots.keys(), "unknown or altered state")
-                require(inventory(state, self.volume.device) == self.slots, "unknown or altered state")
                 yield state
+
+    @contextmanager
+    def checked(self):
+        with self.checked_installation() as state:
+            require(set(os.listdir(state)) == self.slots.keys(), "unknown or altered state")
+            require(inventory(state, self.volume.device) == self.slots, "unknown or altered state")
+            yield state
 
     def receive(self, peer, slot, message, *, interrupt=False):
         # A trusted test harness supplies the peer independently of the untrusted bytes.

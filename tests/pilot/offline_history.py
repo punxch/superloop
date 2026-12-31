@@ -230,10 +230,12 @@ class Coordinator:
 
 
 class Harness:
-    def __init__(self, work, end):
-        self.work = work
+    def __init__(self, work, end, *, private=None):
+        self.work = work if private is None else private
+        self.logs = work / "logs"
         self.end = end
         self.root = Path(tempfile.mkdtemp(prefix="offline-history-", dir="/private/tmp"))
+        self.sites = self.root if private is None else private
         append_file(work / "fixture.path", str(self.root).encode())
         self.probe = self.root / "history_probe.py"
         append_file(self.probe, (HERE / "history_probe.py").read_bytes())
@@ -252,7 +254,7 @@ class Harness:
     def new_case(self, label):
         self.reserve()
         self.case_no += 1
-        path = self.root / f"case-{self.case_no:03}-{label}"
+        path = self.sites / f"case-{self.case_no:03}-{label}"
         path.mkdir()
         return path
 
@@ -267,7 +269,7 @@ class Harness:
 
     def log(self, group, entry):
         self.serial += 1
-        folder = self.work / "logs" / group
+        folder = self.logs / group
         folder.mkdir(parents=True, exist_ok=True)
         append_file(folder / f"{self.serial:04d}.json", encode(entry))
 
