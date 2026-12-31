@@ -41,8 +41,7 @@ def _no_acl(acl_found, error):
     require(not acl_found and error == errno.ENOENT, "extended ACL or missing evidence")
 
 
-def _check(fd):
-    mark = identity(fd)
+def require_no_acl(fd):
     # Darwin ACL_TYPE_EXTENDED. Even an ACL with deny entries requires separate review.
     libc = ctypes.CDLL(None, use_errno=True)
     libc.acl_get_fd_np.restype = ctypes.c_void_p
@@ -52,6 +51,11 @@ def _check(fd):
     if acl:
         libc.acl_free(ctypes.c_void_p(acl))
     _no_acl(bool(acl), error)
+
+
+def _check(fd):
+    mark = identity(fd)
+    require_no_acl(fd)
     return mark
 
 
